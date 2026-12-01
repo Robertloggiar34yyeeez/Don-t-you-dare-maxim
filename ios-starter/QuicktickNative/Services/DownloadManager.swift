@@ -172,7 +172,9 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     }
     #endif
     func download(_ post: Post, refreshSource: Bool = false, hanimeVariant: Int = 0) {
-        guard !metadataFailed, tasks[post.stableID] == nil, !preparing.contains(post.stableID), records.first(where: { $0.key == post.stableID })?.state != .complete else { return }
+        guard !metadataFailed, tasks[post.stableID] == nil, !preparing.contains(post.stableID),
+              !verifying.contains(post.stableID), records.first(where: { $0.key == post.stableID })?.state != .complete else { return }
+        if hanimeVariant == 0 { hanimeVariantAttempts.removeValue(forKey: post.stableID) }
         preparing.insert(post.stableID)
         // Publish the queued state *before* any resolver/network await. Home and
         // Immersive can animate the tap immediately, even on a slow provider.
@@ -289,6 +291,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         update(record.key) { $0.state = .cancelled }
     }
     func retry(_ record: DownloadRecord) {
+        guard !preparing.contains(record.key), !verifying.contains(record.key) else { return }
         cancel(record)
         hanimeVariantAttempts.removeValue(forKey: record.key)
         // A previous signed CDN URL may have expired. Recover the provider
@@ -462,6 +465,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         } else if Provider.identify(record.provider) == .hanime {
             guard await Self.verifyStandaloneVideo(location) else {
                 try? FileManager.default.removeItem(at: location)
+                guard records.contains(where: { $0.key == key && $0.createdAt == record.createdAt &&
+                    ($0.state == .downloading || $0.state == .paused) }) else { return }
                 tasks.removeValue(forKey: key)
                 update(key) { $0.state = .failed; $0.errorMessage = "The saved file was not a playable video." }
                 return
@@ -643,11 +648,14 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     }
     nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         guard let key = downloadTask.taskDescription else { return }
+        let taskID = downloadTask.taskIdentifier
         if let response = downloadTask.response as? HTTPURLResponse, response.statusCode == 429, let host = response.url?.host {
             let deadline = NativeProviderAPI.retryDeadline(response)
             Task { @MainActor in
                 await ProviderRequestGate.shared.block(host: host, until: deadline)
-                guard let record = self.records.first(where: { $0.key == key }) else { return }
+                guard self.tasks[key]?.taskIdentifier == taskID,
+                      self.tasks[key] is URLSessionDownloadTask,
+                      let record = self.records.first(where: { $0.key == key }) else { return }
                 self.tasks.removeValue(forKey: key)
                 let provider = record.offlinePost?.providerKey ?? Provider(rawValue: record.provider.lowercased()) ?? .rule34
                 self.update(key) { $0.state = .failed; $0.errorMessage = APIError.rateLimited(provider, deadline).localizedDescription }
@@ -661,18 +669,35 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             try? handle.close()
             if let reason = DownloadResponseValidator.failure(response: response, header: header,
                                                               expectedVideo: key.hasPrefix("hanime:")) {
-                Task { @MainActor in self.failedTransfer(key, reason: reason) }
+                Task { @MainActor in
+                    guard self.tasks[key]?.taskIdentifier == taskID,
+                          self.tasks[key] is URLSessionDownloadTask else { return }
+                    self.failedTransfer(key, reason: reason)
+                }
                 return
             }
             let dir = root.appendingPathComponent(Self.safeName(key))
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let ext = downloadTask.originalRequest?.url?.pathExtension ?? ""
-            let file = dir.appendingPathComponent("media.\(ext.isEmpty ? "mp4" : ext)")
-            if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+            let file = dir.appendingPathComponent("media-" + UUID().uuidString + "." + (ext.isEmpty ? "mp4" : ext))
             // The temporary file disappears after this callback: move before dispatching to MainActor.
             try FileManager.default.moveItem(at: location, to: file)
-            Task { @MainActor in await self.finished(key, location: file) }
-        } catch { let message = error.localizedDescription; Task { @MainActor in self.update(key) { $0.state = .failed; $0.errorMessage = message } } }
+            Task { @MainActor in
+                guard self.tasks[key]?.taskIdentifier == taskID,
+                      self.tasks[key] is URLSessionDownloadTask else {
+                    try? FileManager.default.removeItem(at: file)
+                    return
+                }
+                await self.finished(key, location: file)
+            }
+        } catch {
+            let message = error.localizedDescription
+            Task { @MainActor in
+                guard self.tasks[key]?.taskIdentifier == taskID,
+                      self.tasks[key] is URLSessionDownloadTask else { return }
+                self.failedTransfer(key, reason: message)
+            }
+        }
     }
     /// Try a fresh authorized Hanime handshake at a lower stream quality.
     /// This starts another actual AVAssetDownloadTask, never a thumbnail transfer.
