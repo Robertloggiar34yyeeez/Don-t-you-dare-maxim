@@ -1,5 +1,32 @@
 import Foundation
 
+// Name matching ignores separators, case and accents without changing
+// canonical provider IDs used for the actual filter request.
+enum DirectorySearch {
+    static func normalized(_ value: String) -> String {
+        value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .filter { $0.isLetter || $0.isNumber }
+    }
+
+    static func niches(_ entries: [RedgifsNiche], matching query: String) -> [RedgifsNiche] {
+        let needle = normalized(query)
+        guard !needle.isEmpty else { return entries }
+        return entries.filter { normalized($0.name).contains(needle) || normalized($0.id).contains(needle) }
+            .sorted { a, b in
+                func rank(_ item: RedgifsNiche) -> Int {
+                    let name = normalized(item.name), id = normalized(item.id)
+                    if name == needle || id == needle { return 0 }
+                    if name.hasPrefix(needle) || id.hasPrefix(needle) { return 1 }
+                    return 2
+                }
+                let left = rank(a), right = rank(b)
+                if left != right { return left < right }
+                if a.postCount != b.postCount { return a.postCount > b.postCount }
+                return a.id < b.id
+            }
+    }
+}
+
 struct TagSuggestion: Decodable, Identifiable, Sendable {
     var id: String { value }
     let value: String

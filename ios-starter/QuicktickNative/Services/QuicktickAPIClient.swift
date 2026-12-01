@@ -12,6 +12,32 @@ struct ArchiveCreator: Codable, Sendable {
     let id: String
     let favorites: Int
     var reference: String { "creator:\(service):\(id)" }
+
+    static func suggestions(in entries: [ArchiveCreator], query: String) -> [TagSuggestion] {
+        let needle = DirectorySearch.normalized(query)
+        guard needle.count >= 2 else { return [] }
+        let ranked = entries.compactMap { creator -> (ArchiveCreator, Int)? in
+            let name = DirectorySearch.normalized(creator.name)
+            let identifier = DirectorySearch.normalized(creator.id)
+            let qualified = DirectorySearch.normalized(creator.name + creator.service)
+            let rank: Int
+            if name == needle || identifier == needle { rank = 0 }
+            else if name.hasPrefix(needle) { rank = 1 }
+            else if identifier.hasPrefix(needle) { rank = 2 }
+            else if name.contains(needle) || qualified.contains(needle) { rank = 3 }
+            else if identifier.contains(needle) { rank = 4 }
+            else { return nil }
+            return (creator, rank)
+        }.sorted { a, b in
+            if a.1 != b.1 { return a.1 < b.1 }
+            if a.0.favorites != b.0.favorites { return a.0.favorites > b.0.favorites }
+            return a.0.reference < b.0.reference
+        }
+        var seen = Set<String>()
+        return ranked.filter { seen.insert($0.0.reference).inserted }.prefix(15).map {
+            TagSuggestion(value: $0.0.reference, label: "\($0.0.name) · \($0.0.service)", count: $0.0.favorites)
+        }
+    }
 }
 
 enum APIError: LocalizedError {
@@ -76,6 +102,8 @@ actor QuicktickAPIClient {
     var credentials = ProviderCredentials()
     private var cloudSyncEnabled = false
     private let redgifsAuth = RedgifsAuthentication()
+    private var nicheDirectorySnapshot: (items: [RedgifsNiche], expiry: Date)?
+    private var nicheDirectoryFlight: Task<[RedgifsNiche], Error>?
     private let havenAuth = HavenAuthentication()
     private var havenPages: [String: (page: PostPage, expiry: Date)] = [:]
     private var havenPageTasks: [String: Task<PostPage, Error>] = [:]
@@ -206,6 +234,34 @@ actor QuicktickAPIClient {
             return try await NativeProviderAPI.redgifsNichesPage(session: session, token: refreshed,
                                                                  page: page, limit: limit, includeArtwork: includeArtwork)
         }
+    }
+
+    // Search the provider directory independently of the visible gallery.
+    // Avoid per-niche artwork requests while indexing and share the scan
+    // across search fields/keystrokes. Do not silently truncate the results.
+    func redgifsNicheDirectory() async throws -> [RedgifsNiche] {
+        if let saved = nicheDirectorySnapshot, saved.expiry > .now { return saved.items }
+        if let running = nicheDirectoryFlight { return try await running.value }
+        let running = Task { () throws -> [RedgifsNiche] in
+            var entries: [RedgifsNiche] = []
+            var seen = Set<String>()
+            for page in 1...1000 {
+                try Task.checkCancellation()
+                let result = try await self.redgifsNichesPage(page: page, limit: 32, includeArtwork: false)
+                let fresh = result.items.filter { seen.insert($0.id).inserted }
+                entries.append(contentsOf: fresh)
+                if !result.hasMore { return entries }
+                guard !fresh.isEmpty else {
+                    throw APIError.server("The niche directory repeated a page before reaching its end. Retry search.")
+                }
+            }
+            throw APIError.server("The niche directory exceeded its supported page range.")
+        }
+        nicheDirectoryFlight = running
+        defer { nicheDirectoryFlight = nil }
+        let entries = try await running.value
+        nicheDirectorySnapshot = (entries, .now.addingTimeInterval(600))
+        return entries
     }
 
     func mangaPages(bookID: String) async throws -> [URL] {
@@ -485,20 +541,8 @@ actor QuicktickAPIClient {
     func suggestions(provider: Provider, query: String) async throws -> [TagSuggestion] {
         guard !query.isEmpty else { return [] }
         if provider == .coomer || provider == .kemono {
-            let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard needle.count >= 2 else { return [] }
             let entries = try await creators(for: provider)
-            return entries.filter { $0.name.localizedLowercase.contains(needle) }
-                .sorted {
-                    let a = $0.name.localizedLowercase.hasPrefix(needle)
-                    let b = $1.name.localizedLowercase.hasPrefix(needle)
-                    if a != b { return a }
-                    if $0.favorites != $1.favorites { return $0.favorites > $1.favorites }
-                    return $0.name.localizedCompare($1.name) == .orderedAscending
-                }
-                .prefix(10).map {
-                    TagSuggestion(value: $0.reference, label: "\($0.name) · \($0.service)", count: $0.favorites)
-                }
+            return ArchiveCreator.suggestions(in: entries, query: query)
         }
         guard provider == .rule34 else { return [] }
         let bytes = try await NativeProviderAPI.data(session: session, url: NativeProviderAPI.url("https://api.rule34.xxx/autocomplete.php", [.init(name: "q", value: query.replacingOccurrences(of: " ", with: "_"))]), provider: provider)

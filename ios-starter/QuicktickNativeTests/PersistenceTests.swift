@@ -107,6 +107,22 @@ final class PersistenceTests: XCTestCase {
         XCTAssertGreaterThan(ShowsGridLayout(availableWidth: 390).cardWidth, 165)
     }
 
+    func testArtistPredictionUsesCanonicalCreatorIdentity() {
+        let creators = [
+            ArchiveCreator(name: "Example Artist", service: "fanbox", id: "AbC42", favorites: 1),
+            ArchiveCreator(name: "Other Example Artist", service: "patreon", id: "99", favorites: 100)
+        ]
+        XCTAssertEqual(ArchiveCreator.suggestions(in: creators, query: "example_artist").first?.value, "creator:fanbox:AbC42")
+        XCTAssertEqual(ArchiveCreator.suggestions(in: creators, query: "abc42").first?.value, "creator:fanbox:AbC42")
+    }
+
+    func testDownloadRetryStopsAfterOneAttemptAndNeverRetriesDenial() {
+        XCTAssertTrue(HanimeTransferRetryPolicy.canRetry(reason: "Network connection lost", attempts: 0))
+        XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "Network connection lost", attempts: 1))
+        XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "HTTP 403", attempts: 0))
+        XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "Offline HLS verification failed", attempts: 0))
+    }
+
     func testShowsGridFitsPhoneAndTabletWidths() {
         for width: CGFloat in [320, 375, 430, 600, 768, 1024, 1366] {
             let layout = ShowsGridLayout(availableWidth: width)

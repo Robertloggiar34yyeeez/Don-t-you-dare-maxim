@@ -54,6 +54,20 @@ struct NativeSearchBar: View {
         VStack(alignment: .leading, spacing: 16) {
             inputRow
             if store.selectedProvider == .rule34 || isArchive { autocompleteRow }
+            if isArchive, let reference = form.archiveCreatorReference {
+                HStack(spacing: 10) {
+                    Image(systemName: "person.crop.circle.fill")
+                    Text(form.archiveCreatorLabel ?? reference).font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button {
+                        form.archiveCreatorReference = nil; form.archiveCreatorLabel = nil
+                    } label: { Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44) }
+                    .accessibilityLabel("Remove artist filter")
+                }
+                .padding(.leading, 12)
+                .background(AppTheme.elevatedSurface, in: Capsule())
+                .accessibilityIdentifier("archive-selected-artist")
+            }
             filterRow
             if store.selectedProvider == .redgifs {
                 redgifsNicheControl
@@ -116,7 +130,7 @@ struct NativeSearchBar: View {
                 .font(.subheadline).foregroundStyle(.secondary)
             Button("Clear keywords") {
                 form.text = ""; form.archiveCreatorReference = nil; form.archiveCreatorLabel = nil
-            }.font(.caption).disabled(form.text.isEmpty)
+            }.font(.caption).disabled(form.text.isEmpty && form.archiveCreatorReference == nil)
         }
     }
 
@@ -153,6 +167,14 @@ struct NativeSearchBar: View {
                                tags: store.selectedProvider == .rule34 ? SearchTag.parse(split.tags) : [],
                                filters: split.filters, pornhub: pornhubFilters, sort: store.feedSort,
                                provider: store.selectedProvider)
+        }
+        if isArchive, parsed.included.count == 1,
+           let reference = parsed.included.first, NativeProviderAPI.archiveCreatorRoute(reference) != nil {
+            if form.archiveCreatorReference != reference {
+                form.archiveCreatorReference = reference
+                form.archiveCreatorLabel = reference
+            }
+            form.text = ""
         }
         if store.selectedProvider == .pornhub { form.pornhub = form.pornhub.normalized }
         if store.selectedProvider == .redgifs {
@@ -224,12 +246,7 @@ struct NativeSearchBar: View {
                 .autocorrectionDisabled()
                 .submitLabel(.search)
                 .onSubmit { submit() }
-                .onChange(of: form.text) { _, value in
-                    if form.archiveCreatorReference != nil, value != form.archiveCreatorLabel {
-                        form.archiveCreatorReference = nil
-                        form.archiveCreatorLabel = nil
-                    }
-                }
+                .disabled(isArchive && form.archiveCreatorReference != nil)
                 .tint(AppTheme.accent)
                 .accessibilityIdentifier("feed-search-input")
             if !form.text.isEmpty {
@@ -268,7 +285,7 @@ struct NativeSearchBar: View {
     @ViewBuilder private var autocompleteRow: some View {
                     if !suggestions.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack { ForEach(suggestions.prefix(6)) { item in
+                            HStack { ForEach(suggestions.prefix(isArchive ? 15 : 6)) { item in
                                 Button(item.label) { chooseSuggestion(item) }
                                     .font(.caption.weight(.medium))
                                     .padding(.horizontal, 12)
@@ -359,7 +376,7 @@ struct NativeSearchBar: View {
         if isArchive {
             form.archiveCreatorReference = suggestion.value
             form.archiveCreatorLabel = suggestion.label
-            form.text = suggestion.label
+            form.text = ""
             suggestions = []
             return
         }
@@ -413,13 +430,18 @@ private struct RedgifsSearchNichePicker: View {
     @State private var hasMore = true
     @State private var loading = false
     @State private var error: String?
+    @State private var directory: [RedgifsNiche] = []
+    @State private var directoryLoaded = false
+    @State private var searchingDirectory = false
+    @State private var directoryError: String?
+    @State private var searchRetry = 0
+    private var searching: Bool { !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     private var visible: [RedgifsNiche] {
-        let needle = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return niches.filter {
-            needle.isEmpty || $0.name.localizedCaseInsensitiveContains(needle) ||
-                $0.id.localizedCaseInsensitiveContains(needle)
-        }
+        guard searching else { return niches }
+        let loaded = Dictionary(niches.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let source = directoryLoaded ? directory.map { loaded[$0.id] ?? $0 } : niches
+        return DirectorySearch.niches(source, matching: search)
     }
 
     var body: some View {
@@ -455,6 +477,16 @@ private struct RedgifsSearchNichePicker: View {
                     }
                     .accessibilityIdentifier("redgifs-niche-\(niche.id)")
                 }
+                if searching {
+                    if searchingDirectory || !directoryLoaded && directoryError == nil {
+                        HStack { ProgressView(); Text("Searching all niches…") }
+                    } else if let directoryError {
+                        Text(directoryError).font(.caption).foregroundStyle(.secondary)
+                        Button("Retry search") { searchRetry += 1 }
+                    } else if visible.isEmpty {
+                        Text("No matching niches").foregroundStyle(.secondary)
+                    }
+                } else {
                 if let error {
                     Text(error).font(.caption).foregroundStyle(.secondary)
                 }
@@ -468,20 +500,25 @@ private struct RedgifsSearchNichePicker: View {
                 } else if visible.isEmpty {
                     Text("No matching niches").foregroundStyle(.secondary)
                 }
+                }
             }
             .searchable(text: $search, prompt: "Find a niche")
             .navigationTitle("Choose a niche")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
-            .task(id: search) {
-                if niches.isEmpty { await loadNextPage() }
-                guard !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-                // Search beyond the currently loaded directory, but bound work
-                // per query and retain the explicit Load More action.
-                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-                for _ in 0..<6 {
-                    guard !Task.isCancelled, hasMore, !loading, error == nil else { break }
-                    await loadNextPage()
+            .task { if niches.isEmpty { await loadNextPage() } }
+            .task(id: "\(searching):\(searchRetry)") {
+                guard searching, !directoryLoaded else { searchingDirectory = false; return }
+                searchingDirectory = true; directoryError = nil
+                do {
+                    try await Task.sleep(for: .milliseconds(180))
+                    let result = try await store.api.redgifsNicheDirectory()
+                    try Task.checkCancellation()
+                    directory = result; directoryLoaded = true; searchingDirectory = false
+                } catch {
+                    if !Task.isCancelled {
+                        searchingDirectory = false; directoryError = error.localizedDescription
+                    }
                 }
             }
         }

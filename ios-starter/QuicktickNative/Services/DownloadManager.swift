@@ -361,7 +361,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         // rewriting downloads.json for every URLSession progress packet caused
         // scrolling stalls until a transfer completed.
         var record = records[index]
-        record.progress = min(1, max(0, value))
+        record.progress = min(0.99, max(0, value))
         if let expectedBytes, expectedBytes > 0 { record.fileSize = expectedBytes }
         records[index] = record
     }
@@ -429,8 +429,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             if record.kind == .file { try? FileManager.default.removeItem(at: location) }
             return
         }
-        let verifiedLocation = location
-        let verifiedKind = record.kind
+        var verifiedLocation = location
+        var verifiedKind = record.kind
         var bookmark: Data?
         if record.kind == .hlsPackage {
             // AVFoundation owns the downloaded package. Its local asset cache,
@@ -438,16 +438,32 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             if let failure = await Self.offlineHLSFailure(location, attempts: 4) {
                 guard records.contains(where: { $0.key == key && $0.createdAt == record.createdAt &&
                     ($0.state == .downloading || $0.state == .paused) }) else { return }
-                failedTransfer(key, reason: "Offline HLS verification failed: " + failure)
+                // Retrying the identical package cannot repair offline-cache
+                // validation. End this attempt instead of looping downloads.
+                tasks.removeValue(forKey: key)
+                update(key) {
+                    $0.state = .failed
+                    $0.errorMessage = "Offline video was not saved: " + failure
+                }
                 return
             }
             // Adapted from AssetDownloadWrapper (MIT): retain the system URL
             // bookmark as well as the existing container-relative path.
             bookmark = try? location.bookmarkData()
+            // Export only from a successfully saved, unprotected local asset
+            // when AVFoundation explicitly supports it. Never invent an MP4
+            // or turn a streaming manifest into a completed video file.
+            if Provider.identify(record.provider) == .hanime,
+               let exported = await exportLocalVideo(location, key: key) {
+                verifiedLocation = exported
+                verifiedKind = .file
+                bookmark = nil
+            }
         } else if Provider.identify(record.provider) == .hanime {
             guard await Self.verifyStandaloneVideo(location) else {
                 try? FileManager.default.removeItem(at: location)
-                failedTransfer(key, reason: "The saved file could not decode video frames. Retry the download.")
+                tasks.removeValue(forKey: key)
+                update(key) { $0.state = .failed; $0.errorMessage = "The saved file was not a playable video." }
                 return
             }
         }
@@ -481,6 +497,26 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         onCompleted?(Post(key: record.key, id: record.postID, provider: record.provider, tags: record.tags))
         if verifiedLocation != location { try? FileManager.default.removeItem(at: location) }
         Task { await measureSize(key, at: verifiedLocation) }
+    }
+
+    private func exportLocalVideo(_ location: URL, key: String) async -> URL? {
+        guard #available(iOS 18.0, *), location.isFileURL else { return nil }
+        let asset = AVURLAsset(url: location)
+        guard (try? await asset.load(.hasProtectedContent)) == false,
+              (try? await asset.load(.isExportable)) == true,
+              let duration = (try? await asset.load(.duration))?.seconds,
+              duration.isFinite, duration > 0,
+              let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough),
+              exporter.supportedFileTypes.contains(.mp4) else { return nil }
+        let dir = root.appendingPathComponent(Self.safeName(key))
+        let file = dir.appendingPathComponent("media-" + UUID().uuidString + ".mp4")
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try await exporter.export(to: file, as: .mp4)
+            if await Self.verifyStandaloneVideo(file, expectedDuration: duration) { return file }
+        } catch { }
+        try? FileManager.default.removeItem(at: file)
+        return nil
     }
 
     static func verifiedOfflineHLS(_ url: URL) async -> Bool {
@@ -643,15 +679,13 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     private func retryHanimeStream(_ key: String, reason: String) -> Bool {
         guard let record = records.first(where: { $0.key == key }),
               record.provider.lowercased() == Provider.hanime.rawValue,
-              record.state != .cancelled, record.state != .complete,
-              !preparing.contains(key) else { return false }
+              record.state == .downloading,
+              !preparing.contains(key), !verifying.contains(key),
+              HanimeTransferRetryPolicy.canRetry(reason: reason, attempts: hanimeVariantAttempts[key] ?? 0) else { return false }
         let nextVariant = (hanimeVariantAttempts[key] ?? 0) + 1
-        guard nextVariant <= 2 else {
-            hanimeVariantAttempts.removeValue(forKey: key)
-            return false
-        }
         hanimeVariantAttempts[key] = nextVariant
-        tasks.removeValue(forKey: key)
+        tasks.removeValue(forKey: key)?.cancel()
+        progressGate.clear(key: key)
         update(key) {
             $0.state = .queued
             $0.progress = 0
@@ -666,7 +700,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     }
     private func failedTransfer(_ key: String, reason: String) {
         guard let record = records.first(where: { $0.key == key }),
-              record.state != .cancelled, record.state != .complete else { return }
+              record.state == .downloading || record.state == .paused else { return }
         if retryHanimeStream(key, reason: reason) { return }
         tasks.removeValue(forKey: key)
         if record.provider.lowercased() == Provider.pornhub.rawValue,
@@ -743,6 +777,17 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         guard let identifier = session.configuration.identifier else { return }
         Task { @MainActor in BackgroundDownloadEvents.complete(identifier) }
+    }
+}
+
+enum HanimeTransferRetryPolicy {
+    static func canRetry(reason: String, attempts: Int) -> Bool {
+        guard attempts == 0 else { return false }
+        let value = reason.lowercased()
+        // Never repeat a denied, protected, rate-limited or invalid transfer.
+        return !["403", "401", "429", "verification", "protected", "not playable", "preview", "webpage", "not a playable", "offline"].contains {
+            value.contains($0)
+        }
     }
 }
 

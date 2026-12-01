@@ -1049,12 +1049,21 @@ private struct RedgifsNicheBrowserView: View {
     @State private var selectedPostID: String?
     @State private var errorMessage: String?
     @State private var searchText = ""
+    @State private var directory: [RedgifsNiche] = []
+    @State private var directoryLoaded = false
+    @State private var searchingDirectory = false
+    @State private var directoryError: String?
+    @State private var searchRetry = 0
+    private var searching: Bool { !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     private var filtered: [RedgifsNiche] {
-        let matching = searchText.isEmpty ? niches
-            : niches.filter { $0.name.localizedCaseInsensitiveContains(searchText) || $0.id.localizedCaseInsensitiveContains(searchText) }
+        if searching {
+            let loaded = Dictionary(niches.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let source = directoryLoaded ? directory.map { loaded[$0.id] ?? $0 } : niches
+            return DirectorySearch.niches(source, matching: searchText)
+        }
         let taste = RedgifsNicheAffinity(liked: Array(store.favorites.values), observed: store.posts)
-        return taste.rankNiches(matching)
+        return taste.rankNiches(niches)
     }
 
     var body: some View {
@@ -1110,8 +1119,20 @@ private struct RedgifsNicheBrowserView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 4)
                 .padding(.top, 8)
-                if loading { ProgressView("Loading niches…").padding(18) }
-                if let errorMessage {
+                if searching {
+                    if searchingDirectory || !directoryLoaded && directoryError == nil {
+                        ProgressView("Searching the full niche directory…").padding(18)
+                    } else if let directoryError {
+                        VStack(spacing: 8) {
+                            Text(directoryError).font(.caption).foregroundStyle(.secondary)
+                            Button("Retry niche search") { searchRetry += 1 }
+                        }.padding(16)
+                    } else if filtered.isEmpty {
+                        ContentUnavailableView("No matching niches", systemImage: "magnifyingglass")
+                    }
+                }
+                if !searching && loading { ProgressView("Loading niches…").padding(18) }
+                if !searching, let errorMessage {
                     VStack(spacing: 9) {
                         Text(errorMessage)
                             .font(.caption).foregroundStyle(AppTheme.secondaryLabel)
@@ -1122,7 +1143,7 @@ private struct RedgifsNicheBrowserView: View {
                     }
                     .padding(.horizontal, 16).padding(.bottom, 16)
                 }
-                if hasMore && !loading && loadingNicheID == nil {
+                if !searching && hasMore && !loading && loadingNicheID == nil {
                     Button("Load more niches") { Task { await loadNextPage() } }
                         .padding(.bottom, 24)
                 }
@@ -1132,12 +1153,19 @@ private struct RedgifsNicheBrowserView: View {
         .navigationTitle("RedGIFs niches")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "Search niches")
-        .task(id: searchText) {
-            guard !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-            for _ in 0..<6 {
-                guard !Task.isCancelled, hasMore, !loading, errorMessage == nil else { break }
-                await loadNextPage()
+        .task(id: "\(searching):\(searchRetry)") {
+            guard searching, !directoryLoaded else { searchingDirectory = false; return }
+            searchingDirectory = true; directoryError = nil
+            do {
+                try await Task.sleep(for: .milliseconds(180))
+                let result = try await store.api.redgifsNicheDirectory()
+                try Task.checkCancellation()
+                directory = result; directoryLoaded = true; searchingDirectory = false
+            } catch {
+                if !Task.isCancelled {
+                    searchingDirectory = false
+                    directoryError = error.localizedDescription
+                }
             }
         }
         .toolbar {

@@ -463,6 +463,18 @@ final class NativeProviderAPITests: XCTestCase {
         XCTAssertTrue(NativeProviderProtocol.log.snapshot().contains { $0.url?.path == "/v2/niches/cosplay/gifs" })
     }
 
+    func testFullNicheSearchFindsUnloadedPagesWithoutArtworkRequests() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        NativeProviderProtocol.log.reset()
+        let directory = try await api.redgifsNicheDirectory()
+        XCTAssertEqual(DirectorySearch.niches(directory, matching: "GAM-ing").map(\.id), ["gaming"])
+        let cached = try await api.redgifsNicheDirectory()
+        XCTAssertEqual(cached.map(\.id), directory.map(\.id))
+        let requests = NativeProviderProtocol.log.snapshot()
+        XCTAssertEqual(requests.filter { $0.url?.path == "/v2/niches" }.count, 2)
+        XCTAssertFalse(requests.contains { $0.url?.path.hasPrefix("/v2/niches/") == true })
+    }
+
     func testRedgifsShowAllNichesPaginatesAndUsesRealPopularPosters() async throws {
         let (api, session) = client(); defer { session.invalidateAndCancel() }
         let first = try await api.redgifsNichesPage(page: 1, limit: 24)
