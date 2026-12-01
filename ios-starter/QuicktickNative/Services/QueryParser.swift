@@ -1,5 +1,32 @@
 import Foundation
 
+// Name matching ignores separators, case and accents without changing
+// canonical provider IDs used for the actual filter request.
+enum DirectorySearch {
+    static func normalized(_ value: String) -> String {
+        value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .filter { $0.isLetter || $0.isNumber }
+    }
+
+    static func niches(_ entries: [RedgifsNiche], matching query: String) -> [RedgifsNiche] {
+        let needle = normalized(query)
+        guard !needle.isEmpty else { return entries }
+        return entries.filter { normalized($0.name).contains(needle) || normalized($0.id).contains(needle) }
+            .sorted { a, b in
+                func rank(_ item: RedgifsNiche) -> Int {
+                    let name = normalized(item.name), id = normalized(item.id)
+                    if name == needle || id == needle { return 0 }
+                    if name.hasPrefix(needle) || id.hasPrefix(needle) { return 1 }
+                    return 2
+                }
+                let left = rank(a), right = rank(b)
+                if left != right { return left < right }
+                if a.postCount != b.postCount { return a.postCount > b.postCount }
+                return a.id < b.id
+            }
+    }
+}
+
 struct TagSuggestion: Decodable, Identifiable, Sendable {
     var id: String { value }
     let value: String
@@ -155,6 +182,22 @@ struct PornhubSearchFilters: Codable, Equatable, Sendable {
     var maximumMinutes = 40 // 40 means 40+ / no upper bound.
     var includedCategory: String? = nil
     var excludedCategories: [String] = []
+    // Optional for backwards-compatible decoding of previously saved filters.
+    var includedEthnicity: String? = nil
+
+    static func categoryKey(_ raw: String) -> String {
+        raw.lowercased().replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    // Classify only explicit category labels returned by the provider. Never
+    // infer a person's ethnicity from a name, image or free-text description.
+    static func isEthnicityCategory(_ raw: String) -> Bool {
+        ["asian", "ebony", "latina", "latino", "interracial", "black", "white",
+         "indian", "japanese", "korean", "chinese", "arab", "middle eastern"]
+            .contains(categoryKey(raw))
+    }
 
     var normalized: Self {
         var value = self
@@ -162,11 +205,19 @@ struct PornhubSearchFilters: Codable, Equatable, Sendable {
         value.maximumMinutes = max(value.minimumMinutes, min(40, max(0, maximumMinutes)))
         value.includedCategory = includedCategory?.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.includedCategory?.isEmpty == true { value.includedCategory = nil }
-        let includedKey = value.includedCategory?.lowercased()
+        value.includedEthnicity = includedEthnicity?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let ethnicity = value.includedEthnicity, !Self.isEthnicityCategory(ethnicity) {
+            value.includedEthnicity = nil
+        }
+        if let legacy = value.includedCategory, Self.isEthnicityCategory(legacy) {
+            if value.includedEthnicity == nil { value.includedEthnicity = legacy }
+            value.includedCategory = nil
+        }
+        let includedKeys = Set([value.includedCategory, value.includedEthnicity].compactMap { $0 }.map(Self.categoryKey))
         var seen = Set<String>()
         value.excludedCategories = excludedCategories.filter {
-            let key = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return !key.isEmpty && key != includedKey && seen.insert(key).inserted
+            let key = Self.categoryKey($0)
+            return !key.isEmpty && !includedKeys.contains(key) && seen.insert(key).inserted
         }.prefix(10).map { $0 }
         return value
     }
@@ -257,6 +308,7 @@ struct SearchDraft: Sendable {
     var filters = SearchFilters()
     var pornhub = PornhubSearchFilters()
     var sort = "recommended"
+    var redgifsNiche: String? = nil
     // Do not reuse a tag-based draft after switching to a keyword provider.
     var provider: Provider? = nil
 }
