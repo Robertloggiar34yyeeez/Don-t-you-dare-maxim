@@ -370,6 +370,11 @@ struct RootView: View {
             .onEnded { swipeTabs($0.translation, vertical: vertical, axisLength: axisLength) }
     }
 
+    // Keep modern iPad navigation targets in the same position while
+    // switching feeds. Only Original UI expands to show transient labels.
+    private var showsExpandedSideDock: Bool { !modernUI && brieflyNamedTab != nil }
+    private var sideDockButtonWidth: CGFloat { showsExpandedSideDock ? 138 : 62 }
+
     private var dockSelectionStyle: AnyShapeStyle {
         modernUI ? AnyShapeStyle(AppTheme.accent.opacity(0.35)) : AnyShapeStyle(AppTheme.gradient)
     }
@@ -394,7 +399,7 @@ struct RootView: View {
             axisLength: axisLength, visibleIndices: visibleTabIndices, accelerated: fastDockEnabled)
         return RoundedRectangle(cornerRadius: 18, style: .continuous)
             .fill(dockSelectionStyle)
-            .frame(width: brieflyNamedTab == nil ? 62 : 138, height: 62)
+            .frame(width: sideDockButtonWidth, height: 62)
             .offset(y: center - 31)
             .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86),
                        value: store.activeTab)
@@ -523,7 +528,7 @@ struct RootView: View {
                         }
                     }
                         .foregroundStyle(.white)
-                        .frame(width: vertical ? (brieflyNamedTab == nil ? 62 : 138) : 54, height: vertical ? 68 : 52)
+                        .frame(width: vertical ? sideDockButtonWidth : 54, height: vertical ? 68 : 52)
                         .background(AppTheme.gradient, in: RoundedRectangle(cornerRadius: modernUI ? 20 : 17, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 17).stroke(.white.opacity(0.25)))
                         .shadow(color: AppTheme.accent.opacity(AppTheme.isDeSlopified ? 0 : (modernUI ? 0.36 : 0.28)), radius: modernUI ? 18 : 13, y: 3)
@@ -551,7 +556,7 @@ struct RootView: View {
                                         .frame(width: 28)
                                         .transition(.opacity)
                                 }
-                                if brieflyNamedTab == tabID {
+                                if showsExpandedSideDock && brieflyNamedTab == tabID {
                                     Text(tabs[index].0)
                                         .font(.system(size: 15, weight: .semibold, design: .rounded))
                                         .lineLimit(1).minimumScaleFactor(0.85)
@@ -576,7 +581,7 @@ struct RootView: View {
                         }
                     }
                     .foregroundStyle(highlightedTab == tabID ? .white : .white.opacity(0.62))
-                    .frame(width: vertical ? (brieflyNamedTab == nil ? 62 : 138) : nil, height: vertical ? 62 : 54)
+                    .frame(width: vertical ? sideDockButtonWidth : nil, height: vertical ? 62 : 54)
                     .frame(maxWidth: vertical ? nil : .infinity)
                     .contentShape(Rectangle())
                 }

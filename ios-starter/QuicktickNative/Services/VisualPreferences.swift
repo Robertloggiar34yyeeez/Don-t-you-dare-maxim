@@ -10,7 +10,7 @@ enum VisualDomain: String, Codable, Sendable {
 /// A small, on-device weighted tag classifier. It runs before preview I/O
 /// or image inference; no model download, user history, or network is needed.
 enum VisualTasteTagRouter {
-    static let version = "tag-router-v1"
+    static let version = "tag-router-v2"
     private static let strong2D: Set<String> = ["2d", "medium:2d", "2d_animation",
         "drawing", "illustration", "manga", "cartoon", "animated_cartoon",
         "hand_drawn_animation", "traditional_animation", "pixel_art", "watercolor", "sketch"]
@@ -18,7 +18,9 @@ enum VisualTasteTagRouter {
         "3d_render", "render", "cgi", "cg_animation", "computer_animation"]
     private static let strongIRL: Set<String> = ["live_action", "medium:live_action",
         "irl", "real_life", "real_person", "photography", "photograph", "photo"]
-    private static let genre2D: Set<String> = ["anime", "hentai", "animation", "animated"]
+    // "Animated" can be a file-format hint (for example a looping real-life
+    // clip); only a structured category may use it as medium evidence.
+    private static let genre2D: Set<String> = ["anime", "hentai", "animation"]
     private static let costume: Set<String> = ["cosplay", "costume", "roleplay", "anime_cosplay"]
     private static let animeSources: Set<Provider> = [.rule34, .hanime, .nhentai]
 
@@ -44,7 +46,7 @@ enum VisualTasteTagRouter {
         let scores: [(VisualDomain, Int)] = [
             (.anime,
                 (!explicit.isDisjoint(with: strong2D) ? 6 : 0) +
-                (!hasCostume && category.map(genre2D.contains) == true ? 5 : 0) +
+                (!hasCostume && category.map({ genre2D.contains($0) || $0 == "animated" }) == true ? 5 : 0) +
                 (!hasCostume && !tags.isDisjoint(with: genre2D) ? (isLoose ? 2 : 4) : 0) +
                 (titleHas(["2d animation", "hand drawn animation"]) ? 3 : 0)),
             (.threeD,

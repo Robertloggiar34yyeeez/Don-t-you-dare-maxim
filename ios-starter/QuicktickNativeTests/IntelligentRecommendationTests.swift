@@ -358,11 +358,16 @@ final class IntelligentRecommendationTests: XCTestCase {
             XCTAssertEqual(VisualDomain.classify(post("b", ["3dcg", "anime"], provider: provider.rawValue)), .threeD)
             XCTAssertEqual(VisualDomain.classify(post("c", ["photo"], provider: provider.rawValue)), .realLife)
             XCTAssertEqual(VisualDomain.classify(post("d", ["photo", "3d"], provider: provider.rawValue)), .mixed)
-            // Catalog entries from these anime-only sources retain their known
-            // medium until explicit photograph/3D evidence overrides it.
-            let expected: VisualDomain = provider == .nhentai ? .anime :
-                ([Provider.pornhub, .eporner, .redgifs].contains(provider) ? .realLife : .uncertain)
-            XCTAssertEqual(VisualDomain.classify(post("e", ["animated", "realistic"], provider: provider.rawValue)), expected)
+            // A looping or "animated" format label does not determine the
+            // medium. Assert the documented fallback for each provider.
+            let expected: VisualDomain
+            switch provider {
+            case .hanime, .nhentai, .hhaven: expected = .anime
+            case .pornhub, .eporner, .redgifs, .erome, .coomer, .spankbang: expected = .realLife
+            case .rule34, .kemono: expected = .uncertain
+            }
+            XCTAssertEqual(VisualDomain.classify(post("e", ["animated", "realistic"], provider: provider.rawValue)),
+                           expected, provider.rawValue)
         }
     }
     func testSpecificArtistMediumAndPresentationOutweighBroadSimilarity() throws {
