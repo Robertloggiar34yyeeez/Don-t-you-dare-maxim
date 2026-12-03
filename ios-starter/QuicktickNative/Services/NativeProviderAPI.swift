@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import WebKit
+import SwiftUI
 
 // Shared by provider APIs and download preparation. A new screen or Retry tap
 // cannot bypass a host's advertised cooldown. Entries are bounded and transient.
@@ -2736,5 +2737,211 @@ extension NativeProviderAPI {
         guard suffix.hasPrefix("/"), !suffix.hasPrefix("//") else { return nil }
         let base = thumbnail ? "https://img.\(domain)/thumbnail/data" : "https://\(domain)/data"
         return URL(string: base + suffix)
+    }
+}
+
+/// Restrict app-owned saves to first-party, standalone video responses.
+/// In particular, a download attribute cannot turn an HLS playlist or a
+/// challenge response into a saved episode.
+enum HanimeWebsiteDownloadPolicy {
+    private static let hosts: Set<String> = ["hanime.tv", "www.hanime.tv", "cdn.hanime.tv", "player.hanime.tv"]
+    private static let extensions: Set<String> = ["mp4", "m4v", "mov"]
+    private static let types: Set<String> = ["video/mp4", "video/x-m4v", "video/quicktime", "application/octet-stream"]
+
+    static func permits(_ url: URL?) -> Bool {
+        guard let url, url.scheme == "https", url.user == nil, url.password == nil, url.port == nil,
+              let host = url.host?.lowercased(), hosts.contains(host) else { return false }
+        return true
+    }
+
+    static func extensionForVideo(response: URLResponse, filename: String) -> String? {
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              permits(http.url), let type = http.mimeType?.lowercased(), types.contains(type) else { return nil }
+        let ext = (filename as NSString).pathExtension.lowercased()
+        if extensions.contains(ext) { return ext }
+        // Some legitimate responses omit a filename. Only use the declared
+        // standalone video MIME type, never a filename from another host.
+        if ext.isEmpty {
+            if type == "video/mp4" { return "mp4" }
+            if type == "video/x-m4v" { return "m4v" }
+            if type == "video/quicktime" { return "mov" }
+        }
+        return nil
+    }
+
+    static func isDirectVideo(_ url: URL?) -> Bool {
+        permits(url) && url.map { extensions.contains($0.pathExtension.lowercased()) } == true
+    }
+}
+
+struct HanimeDownloadWebView: UIViewRepresentable {
+    let url: URL
+    let onStart: @MainActor () -> Void
+    let onError: @MainActor (String) -> Void
+    let onFile: @MainActor (URL) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(owner: self) }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.mediaTypesRequiringUserActionForPlayback = .all
+        let web = WKWebView(frame: .zero, configuration: config)
+        web.navigationDelegate = context.coordinator
+        web.uiDelegate = context.coordinator
+        web.load(URLRequest(url: url))
+        return web
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.owner = self
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.stopLoading()
+        coordinator.cancel()
+    }
+
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+        var owner: HanimeDownloadWebView
+        private var transfer: WKDownload?
+        private var destination: URL?
+        private var lastUserNavigation: Date?
+        private var closed = false
+
+        init(owner: HanimeDownloadWebView) { self.owner = owner }
+
+        private func allowsNavigation(_ url: URL?) -> Bool {
+            guard HanimeWebsiteDownloadPolicy.permits(url), let url else { return false }
+            let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let episode = owner.url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return !path.hasPrefix("videos/hentai/") || path == episode
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            let url = action.request.url
+            guard allowsNavigation(url) else {
+                if action.targetFrame?.isMainFrame != false, action.navigationType == .linkActivated {
+                    owner.onError("This download panel only opens Hanime links.")
+                }
+                decisionHandler(.cancel); return
+            }
+            if action.navigationType == .linkActivated { lastUserNavigation = .now }
+            if action.shouldPerformDownload || (action.navigationType == .linkActivated && HanimeWebsiteDownloadPolicy.isDirectVideo(url)) {
+                decisionHandler(.download)
+            } else {
+                decisionHandler(.allow)
+            }
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigation: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            let response = navigation.response
+            guard allowsNavigation(response.url) else { decisionHandler(.cancel); return }
+            if let http = response as? HTTPURLResponse, http.statusCode >= 400, navigation.isForMainFrame {
+                owner.onError("Hanime did not open this page (HTTP \(http.statusCode)). No video was saved.")
+            }
+            if let http = response as? HTTPURLResponse,
+               http.value(forHTTPHeaderField: "Content-Disposition")?.lowercased().hasPrefix("attachment") == true {
+                decisionHandler(.download)
+            } else {
+                decisionHandler(.allow)
+            }
+        }
+
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            // Keep a first-party Download link that opens a new tab in the
+            // existing panel. Do not send popups to another app.
+            if navigationAction.targetFrame == nil, navigationAction.navigationType == .linkActivated,
+               allowsNavigation(navigationAction.request.url) {
+                lastUserNavigation = .now
+                webView.load(navigationAction.request)
+            }
+            return nil
+        }
+
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            adopt(download)
+        }
+
+        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+            adopt(download)
+        }
+
+        private func adopt(_ download: WKDownload) {
+            let tapped = lastUserNavigation.map { Date.now.timeIntervalSince($0) < 15 } == true
+            let userInitiated: Bool
+            if #available(iOS 18.2, *) { userInitiated = download.isUserInitiated || tapped }
+            else { userInitiated = tapped }
+            guard !closed, transfer == nil else { download.cancel(nil); return }
+            guard userInitiated, HanimeWebsiteDownloadPolicy.permits(download.originalRequest?.url) else {
+                download.cancel(nil)
+                owner.onError("Hanime did not start a supported video download in this panel.")
+                return
+            }
+            lastUserNavigation = nil
+            transfer = download
+            download.delegate = self
+        }
+
+        func download(_ download: WKDownload, willPerformHTTPRedirection response: HTTPURLResponse,
+                      newRequest request: URLRequest, decisionHandler: @escaping (WKDownload.RedirectPolicy) -> Void) {
+            decisionHandler(transfer === download && HanimeWebsiteDownloadPolicy.permits(request.url) ? .allow : .cancel)
+        }
+
+        func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
+                      completionHandler: @escaping (URL?) -> Void) {
+            guard !closed, transfer === download else { completionHandler(nil); return }
+            guard let ext = HanimeWebsiteDownloadPolicy.extensionForVideo(response: response, filename: suggestedFilename) else {
+                transfer = nil
+                completionHandler(nil)
+                owner.onError("Hanime didn’t provide a standalone video file for this download.")
+                return
+            }
+            let file = FileManager.default.temporaryDirectory
+                .appendingPathComponent("quicktick-hanime-" + UUID().uuidString + "." + ext)
+            destination = file
+            owner.onStart()
+            completionHandler(file)
+        }
+
+        func downloadDidFinish(_ download: WKDownload) {
+            guard !closed, transfer === download, let file = destination else { return }
+            transfer = nil; destination = nil
+            owner.onFile(file)
+        }
+
+        func download(_ download: WKDownload, didFailWithError error: any Error, resumeData: Data?) {
+            guard transfer === download else { return }
+            transfer = nil
+            clearTemporaryFile()
+            if !closed { owner.onError("Hanime couldn’t complete the file download. Nothing was saved.") }
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+            let failure = error as NSError
+            if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
+            if transfer == nil, !closed { owner.onError("Could not load the Hanime download page.") }
+        }
+
+        func cancel() {
+            closed = true
+            let active = transfer
+            transfer = nil
+            let file = destination
+            destination = nil
+            if let active {
+                active.cancel { _ in if let file { try? FileManager.default.removeItem(at: file) } }
+            } else if let file {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+
+        private func clearTemporaryFile() {
+            if let destination { try? FileManager.default.removeItem(at: destination) }
+            destination = nil
+        }
     }
 }

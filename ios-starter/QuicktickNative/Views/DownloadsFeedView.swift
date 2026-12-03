@@ -1,6 +1,5 @@
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
 
 /// Local-only search for saved media. Every word must match somewhere in the
 /// title, provider, creator, tags or ID; underscores and case are normalized.
@@ -634,51 +633,54 @@ private struct DownloadContent: View {
     }
 }
 
-/// Uses Safari for Hanime's own Download button and imports only the
-/// standalone file the person explicitly picks from Files.
+/// Shows Hanime's official download control without leaving QuickTick.
 struct HanimeWebsiteDownloadSheet: View {
     @Environment(\.dismiss) private var dismiss
     let manager: DownloadManager
     let post: Post
-    @State private var choosingFile = false
+    @State private var downloading = false
     @State private var importing = false
     @State private var error: String?
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    if let url = HanimeGeneratedAPI.watchURL(for: post) {
-                        Link("Open Hanime in Safari", destination: url)
-                    }
-                    Button("Import from Files") { choosingFile = true }
-                        .disabled(importing)
-                        .accessibilityIdentifier("import-hanime-website-video")
-                    if importing { ProgressView("Checking local video…") }
-                } header: {
-                    Text("Official download")
-                } footer: {
-                    Text("Tap Download on the episode’s Hanime page. Once Safari saves the video, return here and select it from Files. This only works if Hanime provides a standalone video file.")
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Tap Download on the Hanime page below. QuickTick saves the file when Hanime offers a standalone video.")
+                    .font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
+                if downloading || importing {
+                    ProgressView(importing ? "Checking local video…" : "Downloading from Hanime…")
+                        .padding(.horizontal)
                 }
-                if let error { Text(error).font(.footnote).foregroundStyle(.orange) }
+                if let error {
+                    Text(error).font(.footnote).foregroundStyle(.orange).padding(.horizontal)
+                }
+                if let url = HanimeGeneratedAPI.watchURL(for: post) {
+                    HanimeDownloadWebView(url: url, onStart: {
+                        error = nil; downloading = true
+                    }, onError: { message in
+                        downloading = false; error = message
+                    }, onFile: importFile)
+                    .allowsHitTesting(!importing && !downloading)
+                }
             }
+            .padding(.top, 8)
             .navigationTitle("Download on Hanime")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() }.disabled(importing) } }
-            .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.movie]) { result in
-                switch result {
-                case .success(let url):
-                    importing = true; error = nil
-                    Task {
-                        defer { importing = false }
-                        do { try await manager.importHanimeWebsiteVideo(url, for: post); dismiss() }
-                        catch { self.error = error.localizedDescription }
-                    }
-                case .failure(let failure): error = failure.localizedDescription
-                }
-            }
         }
         .interactiveDismissDisabled(importing)
+    }
+
+    private func importFile(_ file: URL) {
+        downloading = false; importing = true; error = nil
+        Task {
+            defer {
+                importing = false
+                try? FileManager.default.removeItem(at: file)
+            }
+            do { try await manager.importHanimeWebsiteVideo(file, for: post); dismiss() }
+            catch { self.error = error.localizedDescription }
+        }
     }
 }
 

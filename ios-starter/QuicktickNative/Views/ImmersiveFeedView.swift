@@ -1230,7 +1230,6 @@ private struct ImmersiveTimeline: View {
 
 private struct ImmersiveDownloadControl: View {
     @ObservedObject var manager: DownloadManager
-    @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let post: Post
     let active: Bool
@@ -1276,7 +1275,7 @@ private struct ImmersiveDownloadControl: View {
             }
             .alert("Download failed", isPresented: $showError) {
                 if record?.isHanimeProtectedOfflineFailure == true {
-                    if let source = record?.hanimeSourceURL { Button("Open Hanime") { openURL(source) } }
+                    if HanimeGeneratedAPI.watchURL(for: post) != nil { Button("Download on Hanime") { showWebsiteDownload = true } }
                 } else {
                     Button("Retry") { if let record { manager.retry(record) } }
                 }

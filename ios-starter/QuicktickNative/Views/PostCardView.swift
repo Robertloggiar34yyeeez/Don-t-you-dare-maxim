@@ -591,7 +591,6 @@ struct PostCardView: View {
 private struct FeedDownloadControl: View {
     let manager: DownloadManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.openURL) private var openURL
     let post: Post
     @State private var taps = 0
     @State private var status: DownloadState?
@@ -660,7 +659,7 @@ private struct FeedDownloadControl: View {
             HanimeWebsiteDownloadSheet(manager: manager, post: post)
         }
         .alert("Offline download unavailable", isPresented: $showOfflineLimit) {
-            if let url = record?.hanimeSourceURL { Button("Open Hanime") { openURL(url) } }
+            if HanimeGeneratedAPI.watchURL(for: post) != nil { Button("Download on Hanime") { showWebsiteDownload = true } }
             Button("OK", role: .cancel) {}
         } message: { Text(OfflineHLSReadiness.hanimeProtectedMessage) }
     }

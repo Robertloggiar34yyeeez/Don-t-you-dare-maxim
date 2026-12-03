@@ -14,7 +14,7 @@ For non-DRM HLS that the provider permits to be stored normally, use `AVAssetDow
 
 ## Hanime’s website downloads
 
-For an episode with a valid Hanime page, QuickTick can open the original page in Safari. Use the site's Download control, then select the saved MP4, M4V, or MOV in QuickTick's **Import from Files** picker. The app copies only the selected local file and verifies that it can play offline before listing it in Downloads. The website handles access and any applicable download permissions; QuickTick does not import protected HLS packages, inspect browser credentials, or promise a file when the site does not offer one.
+For an episode with a valid Hanime page, QuickTick opens an in-app panel for the site's own Download control. A supported first-party MP4, M4V, or MOV download is verified locally before appearing in Downloads. The website handles access and any applicable download permissions; QuickTick does not import protected HLS packages, inspect browser credentials, or promise a file when the site does not offer one.
 
 ## Offline UI
 

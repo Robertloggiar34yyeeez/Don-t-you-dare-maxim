@@ -68,6 +68,23 @@ final class PersistenceTests: XCTestCase {
         XCTAssertFalse(remoteValid)
     }
 
+    func testHanimeWebsiteDownloadLimitsImportsToFirstPartyVideoResponses() throws {
+        func response(_ url: String, _ mime: String, status: Int = 200) throws -> HTTPURLResponse {
+            try XCTUnwrap(HTTPURLResponse(url: try XCTUnwrap(URL(string: url)), statusCode: status,
+                                         httpVersion: nil, headerFields: ["Content-Type": mime]))
+        }
+        let direct = try response("https://cdn.hanime.tv/episode.mp4", "video/mp4")
+        XCTAssertEqual(HanimeWebsiteDownloadPolicy.extensionForVideo(response: direct, filename: "episode.mp4"), "mp4")
+        let playlist = try response("https://hanime.tv/hls/episode.m3u8", "application/vnd.apple.mpegurl")
+        XCTAssertNil(HanimeWebsiteDownloadPolicy.extensionForVideo(response: playlist, filename: "episode.mp4"))
+        let denied = try response("https://cdn.hanime.tv/episode.mp4", "video/mp4", status: 403)
+        XCTAssertNil(HanimeWebsiteDownloadPolicy.extensionForVideo(response: denied, filename: "episode.mp4"))
+        let external = try response("https://cdn.hanime.tv.example.invalid/episode.mp4", "video/mp4")
+        XCTAssertNil(HanimeWebsiteDownloadPolicy.extensionForVideo(response: external, filename: "episode.mp4"))
+        XCTAssertFalse(HanimeWebsiteDownloadPolicy.permits(URL(string: "https://hanime.tv:8443/episode.mp4")))
+        XCTAssertFalse(HanimeWebsiteDownloadPolicy.permits(URL(string: "http://hanime.tv/episode.mp4")))
+    }
+
     @MainActor func testHanimeWebsiteImportRejectsNonVideoAndPersistsLocalClip() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let fake = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
