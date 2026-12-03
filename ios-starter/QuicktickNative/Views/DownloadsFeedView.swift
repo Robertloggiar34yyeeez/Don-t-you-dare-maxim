@@ -666,9 +666,12 @@ private struct DownloadTransferRow: View {
                     Text("\(record.provider) · \(transferLabel(record))")
                         .font(.caption).foregroundStyle(AppTheme.secondaryLabel)
                     Text(record.formattedSize).font(.caption.monospacedDigit())
-                    ProgressView(value: record.progress).tint(AppTheme.accent)
+                    if !record.isHanimeProtectedOfflineFailure {
+                        ProgressView(value: record.progress).tint(AppTheme.accent)
+                    }
                     if let error = record.errorMessage {
-                        Text(error).foregroundStyle(.orange).font(.caption)
+                        Text(record.isHanimeProtectedOfflineFailure ? OfflineHLSReadiness.hanimeProtectedMessage : error)
+                            .foregroundStyle(.orange).font(.caption)
                     }
                 }
             }
@@ -684,7 +687,12 @@ private struct DownloadTransferRow: View {
                     Button("Resume") { manager.resume(record) }
                     Button("Cancel") { manager.cancel(record) }
                 }
-                if record.state == .failed || record.state == .cancelled {
+                if record.isHanimeProtectedOfflineFailure {
+                    if let source = record.hanimeSourceURL {
+                        Link("Open Hanime", destination: source)
+                            .accessibilityIdentifier("open-protected-download-source")
+                    }
+                } else if record.state == .failed || record.state == .cancelled {
                     Button("Retry") { manager.retry(record) }
                 }
                 Spacer()

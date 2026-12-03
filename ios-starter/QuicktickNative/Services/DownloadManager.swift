@@ -193,8 +193,10 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     #endif
     func download(_ post: Post, refreshSource: Bool = false, hanimeVariant: Int = 0) {
         let key = post.stableID
+        let existing = records.first(where: { $0.key == key })
         guard !metadataFailed, tasks[key] == nil, preparing[key] == nil, !deleting.contains(key),
-              !verifying.contains(key), records.first(where: { $0.key == key })?.state != .complete else { return }
+              !verifying.contains(key), existing?.state != .complete,
+              existing?.isHanimeProtectedOfflineFailure != true else { return }
         if hanimeVariant == 0 { hanimeVariantAttempts.removeValue(forKey: key) }
         let preparationID = UUID()
         // Publish the queued state *before* any resolver/network await. Home and
@@ -339,7 +341,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         update(record.key) { $0.state = .cancelled }
     }
     func retry(_ record: DownloadRecord) {
-        guard preparing[record.key] == nil, !verifying.contains(record.key), !deleting.contains(record.key) else { return }
+        guard !record.isHanimeProtectedOfflineFailure, preparing[record.key] == nil,
+              !verifying.contains(record.key), !deleting.contains(record.key) else { return }
         cancel(record)
         hanimeVariantAttempts.removeValue(forKey: record.key)
         // A previous signed CDN URL may have expired. Recover the provider
@@ -502,9 +505,26 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 // Retrying the identical package cannot repair offline-cache
                 // validation. End this attempt instead of looping downloads.
                 tasks.removeValue(forKey: key)
+                let protected = failure == OfflineHLSReadiness.protectedContentReason
+                let hanime = Provider.identify(record.provider) == .hanime
+                if protected {
+                    // This is the AVFoundation-owned location for the
+                    // completed transfer. No offline license is available,
+                    // so don't leave an unusable copy occupying storage.
+                    try? FileManager.default.removeItem(at: location)
+                    progressGate.clear(key: key)
+                }
                 update(key) {
                     $0.state = .failed
                     $0.errorMessage = "Offline video was not saved: " + failure
+                    if protected {
+                        $0.progress = 0
+                        $0.fileSize = nil
+                        $0.offlineHLSVerified = false
+                        $0.hlsAssetBookmark = nil
+                        if !FileManager.default.fileExists(atPath: location.path) { $0.localMediaPath = nil }
+                        if hanime { $0.errorMessage = OfflineHLSReadiness.hanimeProtectedMessage }
+                    }
                 }
                 return
             }
@@ -596,8 +616,11 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 do { try await Task.sleep(for: .milliseconds(500 * attempt)) }
                 catch { return "Verification cancelled." }
             }
-            if let reason = await inspectLocalHLS(url, requiresVideo: requiresVideo) { failure = reason }
-            else { return nil }
+            guard let reason = await inspectLocalHLS(url, requiresVideo: requiresVideo) else { return nil }
+            // An offline cache may settle after completion, but rereading
+            // the same protected asset cannot grant an offline license.
+            if reason == OfflineHLSReadiness.protectedContentReason { return reason }
+            failure = reason
         }
         return failure
     }
@@ -615,7 +638,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         let asset = AVURLAsset(url: url)
         do {
             guard try await asset.load(.hasProtectedContent) == false else {
-                return "Protected content requires a provider-supported offline entitlement."
+                return OfflineHLSReadiness.protectedContentReason
             }
             let playable = try await asset.load(.isPlayable)
             guard playable else { return "AVFoundation reports that the local asset is not playable." }
@@ -877,6 +900,14 @@ enum HanimeTransferRetryPolicy {
 }
 
 enum OfflineHLSReadiness {
+    static let protectedContentReason = "Protected content requires a provider-supported offline entitlement."
+    static let hanimeProtectedMessage = "This Hanime video is protected, and QuickTick has no offline license. Open the original on Hanime to watch it or check for a provider download option."
+
+    static func isProtectedFailure(_ message: String?) -> Bool {
+        guard let message else { return false }
+        return message == hanimeProtectedMessage || message.hasSuffix(protectedContentReason)
+    }
+
     static func isVerified(playable: Bool, duration: Double, cacheReady: Bool?) -> Bool {
         playable && duration.isFinite && duration > 0 && cacheReady == true
     }

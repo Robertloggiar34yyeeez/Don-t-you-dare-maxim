@@ -107,6 +107,25 @@ final class PersistenceTests: XCTestCase {
         XCTAssertGreaterThan(ShowsGridLayout(availableWidth: 390).cardWidth, 165)
     }
 
+    func testHanimeEpisodeArtworkUsesTitlePosterNeverWidePreview() {
+        let series = "https://example.invalid/series-title.jpg"
+        let poster = "https://example.invalid/episode-title.jpg"
+        let scene = "https://example.invalid/wide-scene.jpg"
+        var episode = Post(key: "hanime:series-2", id: "series-2", provider: "Hanime",
+                           mediaUrl: "https://example.invalid/play.m3u8", previewUrl: scene,
+                           thumbUrl: scene, type: "video")
+        episode.episodeCoverURL = scene
+        episode.episodePosterURL = poster
+        XCTAssertEqual(episode.hanimeEpisodeArtwork(showPoster: series), poster)
+        episode.episodePosterURL = scene
+        XCTAssertEqual(episode.hanimeEpisodeArtwork(showPoster: series), series)
+        episode.episodePosterURL = episode.mediaUrl
+        XCTAssertEqual(episode.hanimeEpisodeArtwork(showPoster: ""), "")
+        episode.seriesPosterURL = scene
+        XCTAssertEqual(Post.hanimeShowPoster(in: [episode]), "")
+        XCTAssertEqual(episode.mediaUrl, "https://example.invalid/play.m3u8")
+    }
+
     func testArtistPredictionUsesCanonicalCreatorIdentity() {
         let creators = [
             ArchiveCreator(name: "Example Artist", service: "fanbox", id: "AbC42", favorites: 1),
@@ -212,6 +231,27 @@ final class PersistenceTests: XCTestCase {
                            layout.contentWidth, accuracy: 0.01)
             XCTAssertLessThanOrEqual(layout.contentWidth + 32, width + 0.01)
         }
+    }
+
+    func testProtectedHanimeDownloadOffersOnlyItsOriginalSource() {
+        var record = DownloadRecord(key: "hanime:sample", provider: Provider.hanime.rawValue,
+            postID: "sample", title: "Test animation", tags: [], thumbnailRemoteURL: "",
+            kind: .hlsPackage, state: .failed, progress: 0.99, createdAt: .now)
+        record.pageURL = "https://hanime.tv/videos/hentai/sample"
+        record.errorMessage = "Offline video was not saved: " + OfflineHLSReadiness.protectedContentReason
+        XCTAssertTrue(record.isHanimeProtectedOfflineFailure)
+        XCTAssertEqual(record.hanimeSourceURL?.absoluteString, record.pageURL)
+        XCTAssertNil(record.offlinePost)
+        XCTAssertNil(record.exportURL)
+
+        record.errorMessage = OfflineHLSReadiness.hanimeProtectedMessage
+        XCTAssertTrue(record.isHanimeProtectedOfflineFailure)
+        record.pageURL = "https://hanime.tv.invalid/videos/hentai/sample"
+        XCTAssertNil(record.hanimeSourceURL)
+
+        record.errorMessage = "Offline video was not saved: AVAssetCache reports that the video is not playable offline."
+        XCTAssertFalse(record.isHanimeProtectedOfflineFailure)
+        XCTAssertNil(record.offlinePost)
     }
 
     func testHLSOfflineReadinessRequiresExplicitPositiveCacheStatus() {

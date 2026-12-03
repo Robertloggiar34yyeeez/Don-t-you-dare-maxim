@@ -47,6 +47,14 @@ struct DownloadRecord: Codable, Identifiable, Hashable, Sendable {
         kind == .hlsPackage && (offlineHLSVerified != true ||
             (Provider.identify(provider) == .hanime && offlineHLSValidationVersion != Self.currentHLSValidationVersion))
     }
+    var isHanimeProtectedOfflineFailure: Bool {
+        state == .failed && Provider.identify(provider) == .hanime &&
+            OfflineHLSReadiness.isProtectedFailure(errorMessage)
+    }
+    var hanimeSourceURL: URL? {
+        guard let pageURL else { return nil }
+        return HanimeGeneratedAPI.watchURL(for: Post(key: key, id: postID, provider: provider, pageUrl: pageURL))
+    }
     var formattedSize: String {
         guard let fileSize, fileSize >= 0 else { return "Size unavailable" }
         return ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)

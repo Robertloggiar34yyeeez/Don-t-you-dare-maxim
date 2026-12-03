@@ -873,6 +873,29 @@ final class NativeProviderAPITests: XCTestCase {
         XCTAssertNil(NativeProviderAPI.archiveCreatorRoute("creator:fanbox:../evil"))
     }
 
+    func testArchiveSearchStartsWithPopularArtistsAndKeepsAvatarsInPredictions() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        for provider in [Provider.coomer, .kemono] {
+            NativeProviderProtocol.log.reset()
+            let imageHost = provider == .kemono ? "img.kemono.cr" : "img.coomer.st"
+            let popular = try await api.suggestions(provider: provider, query: " ")
+            XCTAssertEqual(popular.map(\.value), ["creator:fanbox:42", "creator:patreon:51"])
+            XCTAssertEqual(popular.map(\.count), [42, 8])
+            let artist = try XCTUnwrap(popular.first)
+            XCTAssertEqual(artist.avatarURL?.absoluteString, "https://\(imageHost)/icons/fanbox/42")
+
+            let predictions = try await api.suggestions(provider: provider, query: "fix art")
+            XCTAssertEqual(predictions.first?.avatarURL, artist.avatarURL)
+            let feed = try await api.posts(provider: provider,
+                query: ParsedQuery(included: [artist.value], excluded: []), page: 1)
+            XCTAssertFalse(feed.items.isEmpty)
+            XCTAssertEqual(NativeProviderProtocol.log.snapshot().map { $0.url?.path },
+                           ["/api/v1/creators", "/api/v1/fanbox/user/42/posts"])
+        }
+        let invalid = ArchiveCreator(name: "Invalid", service: "../", id: "42", favorites: 0)
+        XCTAssertNil(invalid.avatarURL(for: .kemono))
+    }
+
     func testTypedArchiveArtistSearchUsesExactCreatorNotTitleSearch() async throws {
         let (api, session) = client(); defer { session.invalidateAndCancel() }
         for provider in [Provider.kemono, .coomer] {

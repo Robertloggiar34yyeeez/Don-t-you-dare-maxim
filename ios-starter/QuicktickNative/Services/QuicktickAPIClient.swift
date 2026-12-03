@@ -45,7 +45,41 @@ struct ArchiveCreator: Codable, Sendable {
             .filter { !$0.isEmpty }
     }
 
-    static func suggestions(in entries: [ArchiveCreator], query: String) -> [TagSuggestion] {
+    func avatarURL(for provider: Provider) -> URL? {
+        // Construct the public profile icon URL from a validated creator
+        // identity. Never trust an arbitrary avatar URL from a directory row.
+        guard let route = NativeProviderAPI.archiveCreatorRoute(reference) else { return nil }
+        var components = URLComponents()
+        components.scheme = "https"
+        switch provider {
+        case .coomer: components.host = "img.coomer.st"
+        case .kemono: components.host = "img.kemono.cr"
+        default: return nil
+        }
+        components.path = "/icons/\(route.service)/\(route.id)"
+        return components.url
+    }
+
+    private func prediction(provider: Provider?) -> TagSuggestion {
+        TagSuggestion(value: reference, label: "\(name) · \(service)", count: favorites,
+                      avatarURL: provider.flatMap { avatarURL(for: $0) })
+    }
+
+    static func popular(in entries: [ArchiveCreator], provider: Provider) -> [TagSuggestion] {
+        let ranked = entries.sorted { left, right in
+            if left.favorites != right.favorites { return left.favorites > right.favorites }
+            return left.reference < right.reference
+        }
+        var seen = Set<String>()
+        var result: [TagSuggestion] = []
+        for artist in ranked where seen.insert(artist.reference).inserted {
+            result.append(artist.prediction(provider: provider))
+            if result.count == 8 { break }
+        }
+        return result
+    }
+
+    static func suggestions(in entries: [ArchiveCreator], query: String, provider: Provider? = nil) -> [TagSuggestion] {
         let terms = predictionTerms(query)
         let needle = terms.joined()
         guard needle.count >= 2 else { return [] }
@@ -80,7 +114,7 @@ struct ArchiveCreator: Codable, Sendable {
         }
         var seen = Set<String>()
         return ranked.filter { seen.insert($0.0.reference).inserted }.prefix(15).map {
-            TagSuggestion(value: $0.0.reference, label: "\($0.0.name) · \($0.0.service)", count: $0.0.favorites)
+            $0.0.prediction(provider: provider)
         }
     }
 
@@ -673,13 +707,15 @@ actor QuicktickAPIClient {
     }
 
     func suggestions(provider: Provider, query: String) async throws -> [TagSuggestion] {
-        guard !query.isEmpty else { return [] }
         if provider == .coomer || provider == .kemono {
-            guard ArchiveCreator.predictionTerms(query).joined().count >= 2 else { return [] }
+            let wantsPopular = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard wantsPopular || ArchiveCreator.predictionTerms(query).joined().count >= 2 else { return [] }
             let entries = try await creators(for: provider)
             try Task.checkCancellation()
-            return ArchiveCreator.suggestions(in: entries, query: query)
+            return wantsPopular ? ArchiveCreator.popular(in: entries, provider: provider)
+                : ArchiveCreator.suggestions(in: entries, query: query, provider: provider)
         }
+        guard !query.isEmpty else { return [] }
         guard provider == .rule34 else { return [] }
         let bytes = try await NativeProviderAPI.data(session: session, url: NativeProviderAPI.url("https://api.rule34.xxx/autocomplete.php", [.init(name: "q", value: query.replacingOccurrences(of: " ", with: "_"))]), provider: provider)
         let rows = NativeProviderAPI.rows(try JSONSerialization.jsonObject(with: bytes))

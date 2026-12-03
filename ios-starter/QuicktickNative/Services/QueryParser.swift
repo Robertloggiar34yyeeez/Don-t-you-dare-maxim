@@ -50,6 +50,14 @@ struct TagSuggestion: Decodable, Identifiable, Sendable {
     let value: String
     let label: String
     let count: Int
+    let avatarURL: URL?
+
+    init(value: String, label: String, count: Int, avatarURL: URL? = nil) {
+        self.value = value
+        self.label = label
+        self.count = count
+        self.avatarURL = avatarURL
+    }
 }
 
 /// Home-feed category chips are provider-scoped structured filters, not

@@ -1868,7 +1868,7 @@ private struct HanimeShowsBrowserView: View {
         }
     }
 
-    private func artwork(_ url: String, height: CGFloat, fill: Bool = false) -> some View {
+    private func artwork(_ url: String, height: CGFloat) -> some View {
         // An overlay takes the base view's bounds rather than proposing the
         // image's intrinsic width to the surrounding grid or episode row.
         RoundedRectangle(cornerRadius: 12).fill(AppTheme.elevatedSurface)
@@ -1876,7 +1876,7 @@ private struct HanimeShowsBrowserView: View {
             .overlay {
                 GeometryReader { geometry in
                     if !url.isEmpty {
-                        CachedMediaImage(url: url, pixels: 900, fill: fill)
+                        CachedMediaImage(url: url, pixels: 900, fill: false)
                             .frame(width: geometry.size.width, height: geometry.size.height)
                             .clipped()
                     } else {
@@ -1906,7 +1906,9 @@ private struct HanimeShowsBrowserView: View {
                     HStack(spacing: 8) {
                         Button { play(episode, in: show) } label: {
                             HStack(spacing: 10) {
-                            artwork(episode.episodeCoverURL ?? episode.thumbUrl, height: 90, fill: true).frame(width: 150)
+                            artwork(episode.hanimeEpisodeArtwork(showPoster: show.cover), height: 90)
+                                .frame(width: 60)
+                                .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 5) {
                                 let number = episode.id.split(separator: "-").last.flatMap { Int($0) }
                                 Text("Episode \(number ?? (index + 1))").font(.headline)
@@ -1971,10 +1973,12 @@ struct ShowsGridLayout {
 
 private struct EpisodeDownloadButton: View {
     @ObservedObject var manager: DownloadManager
+    @Environment(\.openURL) private var openURL
     let post: Post
     @State private var showError = false
     private var record: DownloadRecord? { manager.records.first { $0.key == post.stableID } }
     private var symbol: String {
+        if record?.isHanimeProtectedOfflineFailure == true { return "lock" }
         switch record?.state {
         case .some(.complete): return "checkmark.circle.fill"
         case .some(.downloading): return "pause.fill"
@@ -1985,7 +1989,9 @@ private struct EpisodeDownloadButton: View {
     }
     var body: some View {
         Button {
-            if let record {
+            if record?.isHanimeProtectedOfflineFailure == true {
+                showError = true
+            } else if let record {
                 switch record.state {
                 case .downloading: manager.pause(record)
                 case .paused: manager.resume(record)
@@ -2009,12 +2015,20 @@ private struct EpisodeDownloadButton: View {
         .buttonStyle(.plain)
         .disabled(record?.state == .queued || record?.state == .complete)
         .accessibilityLabel("Download episode")
-        .accessibilityValue(record?.state.rawValue ?? "Not downloaded")
+        .accessibilityValue(record?.isHanimeProtectedOfflineFailure == true
+            ? "Offline license unavailable" : (record?.state.rawValue ?? "Not downloaded"))
         .accessibilityIdentifier("episode-download-\(post.stableID)")
         .onChange(of: record?.state) { _, state in if state == .failed { showError = true } }
         .alert("Download failed", isPresented: $showError) {
-            Button("Retry") { if let record { manager.retry(record) } }
+            if record?.isHanimeProtectedOfflineFailure == true {
+                if let source = record?.hanimeSourceURL { Button("Open Hanime") { openURL(source) } }
+            } else {
+                Button("Retry") { if let record { manager.retry(record) } }
+            }
             Button("OK", role: .cancel) {}
-        } message: { Text(record?.errorMessage ?? "Try again.") }
+        } message: {
+            Text(record?.isHanimeProtectedOfflineFailure == true ? OfflineHLSReadiness.hanimeProtectedMessage
+                : (record?.errorMessage ?? "Try again."))
+        }
     }
 }

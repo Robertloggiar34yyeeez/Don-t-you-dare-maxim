@@ -1230,6 +1230,7 @@ private struct ImmersiveTimeline: View {
 
 private struct ImmersiveDownloadControl: View {
     @ObservedObject var manager: DownloadManager
+    @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let post: Post
     let active: Bool
@@ -1237,6 +1238,7 @@ private struct ImmersiveDownloadControl: View {
     @State private var taps = 0
     private var record: DownloadRecord? { manager.records.first { $0.key == post.stableID } }
     private var status: String {
+        if record?.isHanimeProtectedOfflineFailure == true { return "Offline license unavailable" }
         switch record?.state {
         case .some(.complete): return "Saved"
         case .some(.queued), .some(.downloading): return "Downloading"
@@ -1248,13 +1250,15 @@ private struct ImmersiveDownloadControl: View {
     var body: some View {
         Button {
             taps += 1
-            if let record, record.state == .paused { manager.resume(record) }
+            if record?.isHanimeProtectedOfflineFailure == true { showError = true }
+            else if let record, record.state == .paused { manager.resume(record) }
             else if let record, record.state == .failed || record.state == .cancelled { manager.retry(record) }
             else { manager.download(post) }
         } label: {
             Group {
                 if record?.state == .downloading || record?.state == .queued { InfinityLoader(size: 28) }
-                else { Image(systemName: record?.state == .complete ? "checkmark.circle.fill" : "arrow.down.to.line").font(.system(size: 23, weight: .semibold)) }
+                else { Image(systemName: record?.isHanimeProtectedOfflineFailure == true ? "lock"
+                    : (record?.state == .complete ? "checkmark.circle.fill" : "arrow.down.to.line")).font(.system(size: 23, weight: .semibold)) }
             }.foregroundStyle(.white).frame(width: 56, height: 56).contentShape(Circle())
                 .background(.black.opacity(0.16), in: Circle())
                 .overlay(Circle().strokeBorder(.white.opacity(0.25), lineWidth: 1))
@@ -1264,9 +1268,16 @@ private struct ImmersiveDownloadControl: View {
             .sensoryFeedback(.selection, trigger: taps)
             .accessibilityIdentifier(active ? "immersive-Download" : "inactive-Download-\(post.stableID)")
             .alert("Download failed", isPresented: $showError) {
-                Button("Retry") { if let record { manager.retry(record) } }
+                if record?.isHanimeProtectedOfflineFailure == true {
+                    if let source = record?.hanimeSourceURL { Button("Open Hanime") { openURL(source) } }
+                } else {
+                    Button("Retry") { if let record { manager.retry(record) } }
+                }
                 Button("OK", role: .cancel) {}
-            } message: { Text(record?.errorMessage ?? "Please try again.") }
+            } message: {
+                Text(record?.isHanimeProtectedOfflineFailure == true ? OfflineHLSReadiness.hanimeProtectedMessage
+                    : (record?.errorMessage ?? "Please try again."))
+            }
             .onChange(of: record?.state) { _, state in if active, state == .failed { showError = true } }
     }
 }

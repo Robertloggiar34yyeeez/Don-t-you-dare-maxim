@@ -23,6 +23,9 @@ struct NativeSearchBar: View {
     }
     private var tab: Int { immersive ? 1 : 0 }
     private var isArchive: Bool { store.selectedProvider == .kemono || store.selectedProvider == .coomer }
+    private var browsingPopularArtists: Bool {
+        isArchive && form.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
     private var suggestionKey: String {
         "\(store.selectedProvider.rawValue)|\(form.archiveCreatorReference ?? "")|\(form.text)"
     }
@@ -51,7 +54,6 @@ struct NativeSearchBar: View {
             }
             .onAppear(perform: restoreSearchDraft)
             .onDisappear(perform: persistSearchDraft)
-            .task(id: "artist-index-" + store.selectedProvider.rawValue) { await prefetchArtists() }
             .task(id: "pornhub-categories-" + store.selectedProvider.rawValue) { await loadPornhubCategories() }
             .task(id: suggestionKey) { await updateSuggestions() }
             .task(id: suggestionKey) { await updateVideoSuggestions() }
@@ -200,13 +202,6 @@ struct NativeSearchBar: View {
         store.searchDrafts[tab] = form
     }
 
-    private func prefetchArtists() async {
-        #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--ui-testing") { return }
-        #endif
-        if isArchive { await store.api.prefetchArchiveCreators(for: store.selectedProvider) }
-    }
-
     private func loadPornhubCategories() async {
         guard store.selectedProvider == .pornhub else { return }
         if let categories = try? await store.api.pornhubCategories(), !categories.isEmpty {
@@ -232,12 +227,12 @@ struct NativeSearchBar: View {
         } else {
             query = form.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let terms = QueryParser.parse(query).included
-            guard !terms.contains(where: { $0.lowercased().hasPrefix("video:") }),
-                  ArchiveCreator.predictionTerms(query).joined().count >= 2 else { return }
+            guard query.isEmpty || (!terms.contains(where: { $0.lowercased().hasPrefix("video:") }) &&
+                  ArchiveCreator.predictionTerms(query).joined().count >= 2) else { return }
         }
-        guard query.count >= 2 else { return }
+        guard (isArchive && query.isEmpty) || query.count >= 2 else { return }
         do {
-            try await Task.sleep(for: .milliseconds(180))
+            if !query.isEmpty { try await Task.sleep(for: .milliseconds(180)) }
             guard !Task.isCancelled, key == suggestionKey else { return }
             suggestionsLoading = true
             let values = try await store.api.suggestions(provider: provider, query: query)
@@ -372,34 +367,60 @@ struct NativeSearchBar: View {
     @ViewBuilder private var archivePredictions: some View {
         if !suggestions.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Artist predictions").font(.caption.weight(.semibold))
+                Text(browsingPopularArtists
+                     ? (suggestions.contains { $0.count > 0 } ? "Popular artists" : "Artists")
+                     : "Artist predictions")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                ForEach(suggestions) { item in
-                    Button { chooseSuggestion(item) } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "person.crop.circle")
-                            Text(item.label).lineLimit(1)
-                            Spacer()
-                            Image(systemName: "arrow.turn.down.left")
-                        }
-                        .font(.subheadline)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .background(AppTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 10))
-                    }
-                    .buttonStyle(QuicktickPressStyle())
-                    .accessibilityIdentifier("archive-artist-prediction-\(item.id)")
-                }
+                ForEach(suggestions) { item in archiveArtistRow(item) }
             }
+            .accessibilityIdentifier(browsingPopularArtists ? "archive-popular-artists" : "archive-artist-predictions")
         } else if suggestionsLoading {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text("Finding artists…").font(.caption).foregroundStyle(.secondary)
+                Text(browsingPopularArtists ? "Loading artists…" : "Finding artists…")
+                    .font(.caption).foregroundStyle(.secondary)
             }.accessibilityIdentifier("archive-artist-loading")
         } else if suggestionsUnavailable {
-            Text("Artist predictions are temporarily unavailable. You can still search post titles.")
+            Text("Artist listings are temporarily unavailable. You can still search post titles.")
                 .font(.caption).foregroundStyle(.secondary)
         }
+    }
+
+    private func archiveArtistRow(_ item: TagSuggestion) -> some View {
+        Button { chooseSuggestion(item) } label: {
+            HStack(spacing: 10) {
+                archiveArtistAvatar(item)
+                Text(item.label).lineLimit(1)
+                Spacer()
+                Image(systemName: "arrow.turn.down.left")
+                    .foregroundStyle(.secondary)
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 48)
+            .background(AppTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(QuicktickPressStyle())
+        .accessibilityIdentifier("archive-artist-prediction-\(item.id)")
+    }
+
+    private func archiveArtistAvatar(_ item: TagSuggestion) -> some View {
+        AsyncImage(url: item.avatarURL) { phase in
+            if let image = phase.image {
+                image.resizable().scaledToFill()
+            } else {
+                Circle().fill(AppTheme.accent.opacity(0.13))
+                    .overlay {
+                        Image(systemName: "person.fill")
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.accent)
+                    }
+            }
+        }
+        .frame(width: 32, height: 32)
+        .clipShape(Circle())
+        .accessibilityHidden(true)
     }
     private var filterRow: some View {
                     Group { if store.selectedProvider != .pornhub {

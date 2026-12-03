@@ -591,20 +591,26 @@ struct PostCardView: View {
 private struct FeedDownloadControl: View {
     let manager: DownloadManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openURL) private var openURL
     let post: Post
     @State private var taps = 0
     @State private var status: DownloadState?
     @State private var statusLoaded = false
+    @State private var protectedOffline = false
+    @State private var showOfflineLimit = false
+    private var record: DownloadRecord? { manager.records.first { $0.key == post.stableID } }
     private var currentState: DownloadState? {
-        statusLoaded ? status : manager.records.first(where: { $0.key == post.stableID })?.state
+        statusLoaded ? status : record?.state
     }
     private var working: Bool { currentState == .queued || currentState == .downloading }
     private var saved: Bool { currentState == .complete }
     private var failed: Bool { currentState == .failed || currentState == .cancelled }
 
     private func syncStatus() {
-        let latest = manager.records.first(where: { $0.key == post.stableID })?.state
-        if !statusLoaded || latest != status { status = latest }
+        let current = record
+        if !statusLoaded || current?.state != status { status = current?.state }
+        let blocked = current?.isHanimeProtectedOfflineFailure == true
+        if blocked != protectedOffline { protectedOffline = blocked }
         statusLoaded = true
     }
 
@@ -613,8 +619,9 @@ private struct FeedDownloadControl: View {
             taps += 1
             // Resolve the current record on tap; a card can scroll offscreen
             // and return after a background transfer changes state.
-            let record = manager.records.first { $0.key == post.stableID }
-            if let record, record.state == .paused { manager.resume(record) }
+            let record = self.record
+            if record?.isHanimeProtectedOfflineFailure == true { showOfflineLimit = true }
+            else if let record, record.state == .paused { manager.resume(record) }
             else if let record, (record.state == .failed || record.state == .cancelled) { manager.retry(record) }
             else if record?.state != .queued && record?.state != .downloading && record?.state != .complete {
                 manager.download(post)
@@ -623,7 +630,7 @@ private struct FeedDownloadControl: View {
             Group {
                 if working { InfinityLoader(size: 22) }
                 else {
-                    Image(systemName: saved ? "checkmark" : failed ? "arrow.clockwise" : "arrow.down.to.line")
+                    Image(systemName: protectedOffline ? "lock" : (saved ? "checkmark" : failed ? "arrow.clockwise" : "arrow.down.to.line"))
                         .font(.system(size: 20, weight: .semibold))
                         .symbolEffect(.bounce, value: taps)
                         .accessibilityHidden(true)
@@ -640,10 +647,15 @@ private struct FeedDownloadControl: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: working)
         .sensoryFeedback(.selection, trigger: taps)
         .accessibilityLabel("Download")
-        .accessibilityValue(working ? "Downloading" : saved ? "Saved" : failed ? "Failed" : "Not downloaded")
+        .accessibilityValue(protectedOffline ? "Offline license unavailable"
+                            : (working ? "Downloading" : saved ? "Saved" : failed ? "Failed" : "Not downloaded"))
         .accessibilityIdentifier("card-download-\(post.stableID)")
         .onAppear(perform: syncStatus)
         .onReceive(manager.catalogDidChange) { syncStatus() }
+        .alert("Offline download unavailable", isPresented: $showOfflineLimit) {
+            if let url = record?.hanimeSourceURL { Button("Open Hanime") { openURL(url) } }
+            Button("OK", role: .cancel) {}
+        } message: { Text(OfflineHLSReadiness.hanimeProtectedMessage) }
     }
 }
 
