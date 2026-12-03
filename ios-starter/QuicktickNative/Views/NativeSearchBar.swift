@@ -123,7 +123,7 @@ struct NativeSearchBar: View {
             Text("Tap a tag name to remove it. Tap its block icon to include or exclude it.")
                 .font(.caption).foregroundStyle(.secondary)
         } else {
-            Text(isArchive ? "Search post titles or select an artist suggestion to see that creator's posts." :
+            Text(isArchive ? "Search post titles or type an exact artist name. Pick an artist suggestion to disambiguate." :
                 (store.selectedProvider == .hanime
                  ? "Search by title keywords or tags (for example fantasy, ahegao, or \"dark skin\"). Use -\"tag\" to exclude a tag."
                  : "Search titles and keywords. Use quotes for phrases (\"red hair\") and -\"phrase\" to exclude them."))

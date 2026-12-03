@@ -354,11 +354,6 @@ final class IntelligentRecommendationTests: XCTestCase {
     }
     func testContentBasedMediaClassificationAcrossProviders() {
         for provider in Provider.allCases {
-            if provider == .hanime {
-                XCTAssertEqual(VisualDomain.classify(post("a", ["photo"], provider: provider.rawValue)), .anime)
-                XCTAssertEqual(VisualDomain.classify(post("b", ["3dcg"], provider: provider.rawValue)), .anime)
-                continue
-            }
             XCTAssertEqual(VisualDomain.classify(post("a", ["2d"], provider: provider.rawValue)), .anime)
             XCTAssertEqual(VisualDomain.classify(post("b", ["3dcg", "anime"], provider: provider.rawValue)), .threeD)
             XCTAssertEqual(VisualDomain.classify(post("c", ["photo"], provider: provider.rawValue)), .realLife)

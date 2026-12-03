@@ -31,28 +31,19 @@ enum VisualDiscoveryPolicy {
     }
 }
 
-/// Routes known anime sources through the same on-device WD-v3 pipeline as
-/// Rule34. Catalog videos use their bounded poster image, never a stream or
-/// network request on the scrolling/playback path.
+/// Only clearly illustrated posts on the three allowed sources enter WD.
 enum AnimeVisualRecommendationPolicy {
     static func usesWDTagger(_ post: Post, domain: VisualDomain) -> Bool {
-        guard !post.isAudio else { return false }
-        return domain == .anime || (domain == .uncertain &&
-            (post.providerKey == .kemono || post.providerKey == .hhaven ||
-             post.providerKey == .hanime || post.providerKey == .nhentai || post.providerKey == .rule34))
+        VisualTasteTagRouter.model(for: domain, provider: post.providerKey, isAudio: post.isAudio) == .wdTagger
     }
 
     static func fetchesIdlePreview(_ post: Post, domain: VisualDomain,
                                    favorite: Bool, disliked: Bool, lightweight: Bool) -> Bool {
         guard !lightweight else { return false }
-        // Unseen Haven cards are often video posters that have not passed
-        // through the decoded image cache. Fetch a *small* preview in the
-        // existing serial, Wi-Fi-only idle worker so visual ranking can learn
-        // from more than just previously opened posts.
+        // Fetch a small preview only in the existing serial Wi-Fi idle worker.
         return favorite || disliked ||
             (post.providerKey == .rule34 || post.providerKey == .redgifs || post.providerKey == .spankbang) ||
-            ((post.providerKey == .hhaven || post.providerKey == .hanime ||
-              post.providerKey == .nhentai) && usesWDTagger(post, domain: domain))
+            usesWDTagger(post, domain: domain)
     }
 
     static func mergeWD(_ tagged: WDAnimeTagger.Result, into features: inout VisualFeatures) {
@@ -103,6 +94,13 @@ actor VisualAnalysisService {
     private(set) var cacheHits = 0
     func metadataTaxonomy() -> VisualTagTaxonomy? { loadTaxonomy(); return taxonomy }
     private func profileKey(_ post: Post) -> String { TasteConcepts.profileKey(post) }
+    private func compatibleCachedFeatures(_ post: Post, metadata: VisualFeatures) -> VisualFeatures? {
+        guard let cached = state.features[post.stableID], cached.domain == metadata.domain else { return nil }
+        let model = VisualTasteTagRouter.model(for: metadata.domain, provider: post.providerKey, isAudio: post.isAudio)
+        if cached.version.contains("+wd-vit"), model != .wdTagger { return nil }
+        if cached.version.hasPrefix("mobileclip"), model != .irl { return nil }
+        return cached
+    }
     private func likeEvidence(_ features: VisualFeatures) -> VisualFeatures {
         // Record non-pixel vectors separately; they are not needed for undo and
         // keeping every large embedding would overgrow the saved visual state.
@@ -157,9 +155,8 @@ actor VisualAnalysisService {
     func record(_ event: RecommendationEvent, post: Post, queueAnalysis: Bool = true) {
         restore()
         guard !Task.isCancelled, let metadata = VisualFeatures.metadata(post, taxonomy: taxonomy) else { return }
-        let cached = state.features[post.stableID]
         let features = (event == .unlike ? state.likedEvidence?[post.stableID] : nil)
-            ?? (cached?.domain == metadata.domain ? cached! : metadata)
+            ?? compatibleCachedFeatures(post, metadata: metadata) ?? metadata
         let eventProfileKey = event == .unlike
             ? state.likedProfileKeys?[post.stableID] ?? profileKey(post) : profileKey(post)
         switch event {
@@ -228,7 +225,8 @@ actor VisualAnalysisService {
         for post in favorites {
             guard let metadata = VisualFeatures.metadata(post, taxonomy: taxonomy) else { continue }
             let cached = state.features[post.stableID]
-            var features = cached?.domain == metadata.domain ? cached! : metadata
+            let compatible = compatibleCachedFeatures(post, metadata: metadata)
+            var features = compatible ?? metadata
             let key = profileKey(post)
             if state.likedProfileKeys == nil { state.likedProfileKeys = [:] }
             // Move a saved like to its corrected medium without leaving a
@@ -237,7 +235,8 @@ actor VisualAnalysisService {
             let previousKey = state.likedProfileKeys?[post.stableID] ?? previous.map {
                 (post.providerKey?.rawValue ?? post.provider.lowercased()) + "|" + $0.domain.rawValue
             }
-            if state.liked.contains(post.stableID), let previousKey, previousKey != key, let previous {
+            if state.liked.contains(post.stableID), let previousKey, let previous,
+               previousKey != key || (cached?.pixelsAnalyzed == true && compatible == nil) {
                 state.profiles[previousKey, default: VisualProfile()].record(.unlike, features: previous)
                 state.profiles[key, default: VisualProfile()].record(.like, features: features)
                 if state.likedEvidence == nil { state.likedEvidence = [:] }
@@ -345,17 +344,13 @@ actor VisualAnalysisService {
     private func revision(_ post: Post) -> String {
         let sources = [post.mediaUrl, post.previewUrl, post.thumbUrl].map { FeedExclusions.canonicalMediaURL($0) ?? $0 }
         let content = (sources + [post.tags.sorted().joined(separator: " "), post.category ?? "", post.type, post.creator ?? "", post.caption ?? ""]).joined(separator: "|")
-        let eligible = VisualDomain.classify(post).map {
-            VisualAppearanceEncoder.prefersMobileCLIP(domain: $0, provider: post.provider)
-        } == true
-        let encoderVersion = eligible && MobileCLIP2RealLifeEncoder.isInstalled()
+        let model = VisualTasteTagRouter.model(for: VisualTasteTagRouter.domain(for: post),
+                                             provider: post.providerKey, isAudio: post.isAudio)
+        let encoderVersion = model == .irl && MobileCLIP2RealLifeEncoder.isInstalled()
             ? MobileCLIP2RealLifeEncoder.version
-            : eligible && MobileCLIPRealLifeEncoder.isInstalled() ? MobileCLIPRealLifeEncoder.version : "vision"
-        // Reroute cached analysis for mixed catalogs without rescanning unrelated sources.
-        let routingRevision = post.providerKey == .hanime ? "|hanime-wd-v2"
-            : (post.providerKey?.defaultsToRealLife == true ? "|mixed-catalog-medium-v1"
-                : (post.providerKey == .rule34 ? "|context-v4" : ""))
-        return TasteConcepts.version + "|kemono-wd-v1|hhaven-wd-v1|irl-frames-v1|appearance-wd-v3-fp16|" + encoderVersion + routingRevision
+            : model == .irl && MobileCLIPRealLifeEncoder.isInstalled() ? MobileCLIPRealLifeEncoder.version : "vision"
+        return TasteConcepts.version + "|irl-frames-v1|appearance-wd-v3-fp16|" + encoderVersion
+            + "|" + VisualTasteTagRouter.version + "|" + model.rawValue
             + "|" + (taxonomy?.version ?? "no-taxonomy") + "|" + SHA256.hash(data: Data(content.utf8)).map { String(format: "%02x", $0) }.joined()
     }
     /// Called for every favorite over successive idle slices. Ledger prevents repeated learning.
@@ -378,7 +373,7 @@ actor VisualAnalysisService {
         restore()
         loadTaxonomy() // Only reached by deferred analysis, never feed publication.
         guard let metadata = VisualFeatures.metadata(post, taxonomy: taxonomy) else { return }
-        if let old = state.features[post.stableID], old.domain == metadata.domain {
+        if let old = compatibleCachedFeatures(post, metadata: metadata) {
             var updated = old
             updated.subjects = Array(Set(old.subjects + metadata.subjects)).sorted()
             updated.artists = Array(Set((old.artists ?? []) + (metadata.artists ?? []))).sorted()
@@ -401,7 +396,7 @@ actor VisualAnalysisService {
         }
         guard (useVision || lightweight), resourcesAllowAnalysis() else { return }
         if lightweight, lightVersions[post.stableID] == revision { return }
-        let before = state.features[post.stableID]?.domain == metadata.domain ? state.features[post.stableID]! : metadata
+        let before = compatibleCachedFeatures(post, metadata: metadata) ?? metadata
         var preview = await MediaImagePipeline.shared.cachedAnalysisImage(raw: post.cardPreviewURL)
         if preview == nil,
            AnimeVisualRecommendationPolicy.fetchesIdlePreview(post, domain: metadata.domain,
@@ -424,7 +419,8 @@ actor VisualAnalysisService {
         if preview == nil { preview = sampled.first }
         guard let image = preview, resourcesAllowAnalysis() else { return }
         var enriched = metadata
-        let useWDTagger = AnimeVisualRecommendationPolicy.usesWDTagger(post, domain: before.domain)
+        let model = VisualTasteTagRouter.model(for: before.domain, provider: post.providerKey, isAudio: post.isAudio)
+        let useWDTagger = model == .wdTagger
         let taggerCoolingDown = !lightweight && useWDTagger ? await animeTagger.cooldownDelay() > 0 : false
         enriched.pixelsAnalyzed = true
         enriched.version = "cached-appearance-v2"
@@ -433,7 +429,7 @@ actor VisualAnalysisService {
         if !before.embedding.isEmpty, lightVersions[post.stableID] == revision {
             enriched.embedding = before.embedding; enriched.attributes.merge(before.attributes, uniquingKeysWith: max)
             enriched.version = before.version
-        } else if !lightweight, let encoded = try? await VisualAppearanceEncoder.embedding(image, domain: before.domain, provider: post.provider) {
+        } else if !lightweight, let encoded = try? await VisualAppearanceEncoder.embedding(image, domain: model == .irl ? .realLife : nil, provider: post.provider) {
             enriched.embedding = encoded.vector; enriched.version = encoded.version
         }
         if !sampled.isEmpty, !lightweight, resourcesAllowAnalysis() {
@@ -464,8 +460,7 @@ actor VisualAnalysisService {
         }
         guard resourcesAllowAnalysis() else { return }
         if !lightweight, !taggerCoolingDown, useWDTagger,
-           let tagged = await animeTagger.analyze(image, domain: before.domain),
-           (before.domain == .anime || tagged.attributes.count >= 4) {
+           let tagged = await animeTagger.analyze(image, domain: before.domain) {
             AnimeVisualRecommendationPolicy.mergeWD(tagged, into: &enriched)
             enriched.version += "+wd-vit-v3-7f6b584-fp16"
             let mapped = TasteConcepts.resolve(before.domain == .anime ? tagged.subjects : [])
@@ -475,8 +470,7 @@ actor VisualAnalysisService {
             }
         }
         guard resourcesAllowAnalysis() else { return }
-        if !lightweight, (before.domain == .realLife ||
-            IRLVideoFrameSamplingPlan.eligible(post, domain: before.domain)) {
+        if !lightweight, model == .irl {
             // Vision labels describe presentation. Faces are never identity evidence.
             enriched.attributes.merge(await VisualAppearanceEncoder.sceneAttributes(image), uniquingKeysWith: max)
         }
@@ -520,8 +514,7 @@ actor VisualAnalysisService {
         return Dictionary(posts.prefix(512).compactMap { post -> (String, Double)? in
             guard let metadata = VisualFeatures.metadata(post, taxonomy: taxonomy),
                   let p = state.profiles[profileKey(post)] else { return nil }
-            let cached = state.features[post.stableID]
-            let f = cached?.domain == metadata.domain ? cached! : metadata
+            let f = compatibleCachedFeatures(post, metadata: metadata) ?? metadata
             return (post.stableID, p.score(f))
         }, uniquingKeysWith: { first, _ in first })
     }

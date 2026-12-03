@@ -2416,10 +2416,11 @@ extension NativeProviderAPI {
     // Creator identities are exact service/user pairs. They are never put into
     // arbitrary URL paths without this validation.
     static func archiveCreatorRoute(_ value: String) -> (service: String, id: String)? {
-        let pieces = value.split(separator: ":").map(String.init)
+        let pieces = value.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
         guard pieces.count == 3, pieces[0] == "creator" else { return nil }
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
-        guard [pieces[1], pieces[2]].allSatisfy({ !$0.isEmpty && $0.unicodeScalars.allSatisfy(allowed.contains) }) else { return nil }
+        guard [pieces[1], pieces[2]].allSatisfy({ !$0.isEmpty && $0.count <= 160 && $0 != "." && $0 != ".." &&
+              $0.unicodeScalars.allSatisfy(allowed.contains) }) else { return nil }
         return (pieces[1], pieces[2])
     }
 
@@ -2437,15 +2438,24 @@ extension NativeProviderAPI {
                 if let list = json as? [[String: Any]] { entries = list }
                 else { entries = rows((json as? [String: Any])?["creators"]) }
                 guard !entries.isEmpty else { throw APIError.invalidResponse }
-                return entries.compactMap { entry in
-                    let name = text(entry["name"]), service = text(entry["service"]), id = text(entry["id"])
+                let creators = entries.compactMap { entry -> ArchiveCreator? in
+                    let name = text(entry["name"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let service = text(entry["service"]).lowercased()
+                    let id = text(entry["id"])
                     guard !name.isEmpty, !service.isEmpty, !id.isEmpty,
                           archiveCreatorRoute("creator:\(service):\(id)") != nil else { return nil }
+                    let favorites = number(entry["favorited"])
                     return ArchiveCreator(name: name, service: service, id: id,
-                                          favorites: Int(number(entry["favorited"])))
+                        favorites: favorites.isFinite ? Int(max(0, min(favorites, 1_000_000_000))) : 0)
                 }
+                guard !creators.isEmpty else { throw APIError.invalidResponse }
+                return creators
             } catch is CancellationError { throw CancellationError() }
-            catch { lastError = error }
+            catch APIError.providerStatus(_, let status) where [401, 403, 451].contains(status) {
+                throw APIError.providerStatus(provider, status)
+            } catch APIError.rateLimited(let source, let deadline) {
+                throw APIError.rateLimited(source, deadline)
+            } catch { lastError = error }
         }
         throw lastError
     }

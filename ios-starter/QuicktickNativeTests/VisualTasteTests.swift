@@ -175,15 +175,15 @@ final class VisualTasteTests: XCTestCase {
                                            recent: [], visualScores: scores)
         XCTAssertEqual(ranked.first?.stableID, preferred.stableID)
     }
-    func testHavenCatalogAndSavedVideosUseDeferredAnimeWDTagger() {
+    func testLegacyHavenKeepsAnimeDomainWithoutWDTagger() {
         let haven = Post(key: "hhaven:12", id: "12", provider: "hhaven", tags: ["hentai"],
                          thumbUrl: "https://cdn.hentaihaven.app/thumb.jpg", type: "video")
         let legacy = Post(key: "hhaven:13", id: "13", provider: "hhaven",
                           thumbUrl: haven.thumbUrl, type: "video")
         for post in [haven, legacy] {
             XCTAssertEqual(VisualDomain.classify(post), .anime)
-            XCTAssertTrue(AnimeVisualRecommendationPolicy.usesWDTagger(post, domain: .anime))
-            XCTAssertTrue(AnimeVisualRecommendationPolicy.fetchesIdlePreview(post, domain: .anime,
+            XCTAssertFalse(AnimeVisualRecommendationPolicy.usesWDTagger(post, domain: .anime))
+            XCTAssertFalse(AnimeVisualRecommendationPolicy.fetchesIdlePreview(post, domain: .anime,
                 favorite: false, disliked: false, lightweight: false))
             XCTAssertFalse(AnimeVisualRecommendationPolicy.fetchesIdlePreview(post, domain: .anime,
                 favorite: false, disliked: false, lightweight: true))
@@ -283,13 +283,13 @@ final class VisualTasteTests: XCTestCase {
     func testMobileCLIPOnlyTargetsExplicitPhotosOrUnknownRealLifeVideoProviders() {
         XCTAssertTrue(VisualAppearanceEncoder.prefersMobileCLIP(domain: .realLife, provider: "rule34"))
         for provider in ["pornhub", "ePorner", "redgifs", "SpankBang"] {
-            XCTAssertTrue(VisualAppearanceEncoder.prefersMobileCLIP(domain: .uncertain, provider: provider))
+            XCTAssertFalse(VisualAppearanceEncoder.prefersMobileCLIP(domain: .uncertain, provider: provider))
             XCTAssertFalse(VisualAppearanceEncoder.prefersMobileCLIP(domain: .anime, provider: provider))
             XCTAssertFalse(VisualAppearanceEncoder.prefersMobileCLIP(domain: .threeD, provider: provider))
         }
         XCTAssertFalse(VisualAppearanceEncoder.prefersMobileCLIP(domain: .uncertain, provider: "rule34"))
-        XCTAssertTrue(VisualAppearanceEncoder.prefersMobileCLIP(domain: .anime, provider: "rule34"))
-        XCTAssertTrue(VisualAppearanceEncoder.prefersMobileCLIP(domain: .threeD, provider: "rule34"))
+        XCTAssertFalse(VisualAppearanceEncoder.prefersMobileCLIP(domain: .anime, provider: "rule34"))
+        XCTAssertFalse(VisualAppearanceEncoder.prefersMobileCLIP(domain: .threeD, provider: "rule34"))
         let unknownVideo = Post(key: "unknown", id: "1", provider: "redgifs", tags: ["solo"], type: "video")
         XCTAssertEqual(VisualDomain.classify(unknownVideo), .realLife)
         let taggedAnime = Post(key: "anime", id: "2", provider: "redgifs", tags: ["2d", "anime"], type: "video")
@@ -297,7 +297,7 @@ final class VisualTasteTests: XCTestCase {
     }
     func testHanimeUsesWDTaggerAndEromeUsesIRLVisualTaste() {
         let hanime = Post(key: "hanime:fantasy", id: "fantasy", provider: "Hanime",
-                          tags: ["photo"], thumbUrl: "https://cdn.hanime.tv/poster.jpg", type: "video")
+                          tags: ["2d animation"], thumbUrl: "https://cdn.hanime.tv/poster.jpg", type: "video")
         let erome = Post(key: "erome:ABC123", id: "ABC123", provider: "Erome",
                          tags: ["anime", "cosplay"], thumbUrl: "https://s7.erome.com/album/poster.jpg", type: "video")
         XCTAssertEqual(VisualDomain.classify(hanime), .anime)
@@ -332,12 +332,35 @@ final class VisualTasteTests: XCTestCase {
             XCTAssertEqual(VisualDomain.classify(real), .realLife)
             XCTAssertEqual(VisualDomain.classify(rendered), .threeD)
             XCTAssertEqual(VisualDomain.classify(ambiguous), .mixed)
-            XCTAssertTrue(AnimeVisualRecommendationPolicy.usesWDTagger(illustrated, domain: .anime))
+            XCTAssertFalse(AnimeVisualRecommendationPolicy.usesWDTagger(illustrated, domain: .anime))
             XCTAssertFalse(IRLVideoFrameSamplingPlan.eligible(illustrated, domain: .anime))
             XCTAssertTrue(IRLVideoFrameSamplingPlan.eligible(real, domain: .realLife))
             XCTAssertEqual(TasteConcepts.profileKey(real), provider.rawValue + "|realLife")
             XCTAssertEqual(TasteConcepts.profileKey(illustrated), provider.rawValue + "|anime")
         }
+    }
+
+    func testTagRouterChoosesSpecialistOnlyForTheRightMediumAndSource() {
+        for provider in Provider.allCases + [.hhaven] {
+            func model(_ tags: [String], type: String = "video") -> VisualTasteTagRouter.Model {
+                let post = Post(key: "router", id: "router", provider: provider.rawValue, tags: tags, type: type)
+                return VisualTasteTagRouter.model(for: VisualTasteTagRouter.domain(for: post),
+                                                provider: provider, isAudio: post.isAudio)
+            }
+            let allowsWD = [Provider.rule34, .hanime, .nhentai].contains(provider)
+            XCTAssertEqual(model(["2D animation"]), allowsWD ? .wdTagger : .general, provider.rawValue)
+            XCTAssertEqual(model(["live-action"]), .irl, provider.rawValue)
+            XCTAssertEqual(model(["2d", "live_action"]), .general, provider.rawValue)
+            XCTAssertEqual(model(["CGI"]), .general, provider.rawValue)
+            XCTAssertEqual(model(["2d"], type: "audio"), .general, provider.rawValue)
+        }
+        let cosplayPost = Post(key: "cosplay", id: "cosplay", provider: "SpankBang",
+                               tags: ["anime", "cosplay", "real person"], type: "video")
+        XCTAssertEqual(VisualTasteTagRouter.domain(for: cosplayPost), .realLife)
+        var explicit = cosplayPost
+        explicit.caption = "Live action adaptation"
+        explicit.tags = ["2d", "illustration"]
+        XCTAssertEqual(VisualTasteTagRouter.domain(for: explicit), .anime)
     }
 
     func testReclassifyingSavedLikeTransfersItsEvidenceWithoutDoubleCounting() async {

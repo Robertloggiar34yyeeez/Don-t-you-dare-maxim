@@ -1194,7 +1194,7 @@
 				"CODE_SIGN_STYLE" = "Automatic";
 				"SWIFT_EMIT_LOC_STRINGS" = "YES";
 				"MARKETING_VERSION" = "1.2";
-				"CURRENT_PROJECT_VERSION" = "35";
+				"CURRENT_PROJECT_VERSION" = "36";
 				"INFOPLIST_KEY_QUICKTICK_API_BASE_URL" = "$(QUICKTICK_API_BASE_URL)";
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation" = "YES";
 				"INFOPLIST_KEY_UILaunchScreen_Generation" = "YES";
@@ -1221,7 +1221,7 @@
 				"CODE_SIGN_STYLE" = "Automatic";
 				"SWIFT_EMIT_LOC_STRINGS" = "YES";
 				"MARKETING_VERSION" = "1.2";
-				"CURRENT_PROJECT_VERSION" = "35";
+				"CURRENT_PROJECT_VERSION" = "36";
 				"INFOPLIST_KEY_QUICKTICK_API_BASE_URL" = "$(QUICKTICK_API_BASE_URL)";
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation" = "YES";
 				"INFOPLIST_KEY_UILaunchScreen_Generation" = "YES";

@@ -789,6 +789,41 @@ final class NativeProviderAPITests: XCTestCase {
         XCTAssertNil(NativeProviderAPI.archiveCreatorRoute("creator:fanbox:../evil"))
     }
 
+    func testTypedArchiveArtistSearchUsesExactCreatorNotTitleSearch() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        for provider in [Provider.kemono, .coomer] {
+            NativeProviderProtocol.log.reset()
+            let host = provider == .kemono ? "kemono.cr" : "coomer.st"
+            let direct = try await api.posts(provider: provider,
+                query: QueryParser.parse("\"Fixture Artist\""), page: 1)
+            XCTAssertEqual(direct.items.count, 3)
+            let filtered = try await api.posts(provider: provider,
+                query: QueryParser.parse("artist:fixture_artist -cosplay"), page: 2)
+            XCTAssertTrue(filtered.items.isEmpty, "Keep explicit exclusions after resolving the artist")
+            let requests = NativeProviderProtocol.log.snapshot()
+            XCTAssertEqual(requests.map { $0.url?.path },
+                ["/api/v1/creators", "/api/v1/fanbox/user/42/posts", "/api/v1/fanbox/user/42/posts"])
+            XCTAssertTrue(requests.allSatisfy {
+                $0.url?.host == host && $0.value(forHTTPHeaderField: "Cookie") == nil &&
+                    $0.value(forHTTPHeaderField: "Authorization") == nil
+            })
+            let suggestions = try await api.suggestions(provider: provider, query: "artist:fixture")
+            XCTAssertEqual(suggestions.first?.value, "creator:fanbox:42")
+        }
+    }
+
+    func testAmbiguousArchiveArtistNeedsExactSelection() {
+        let artists = [
+            ArchiveCreator(name: "Same Name", service: "fanbox", id: "AbC42", favorites: 1),
+            ArchiveCreator(name: "Same Name", service: "patreon", id: "31", favorites: 100)
+        ]
+        XCTAssertNil(ArchiveCreator.exactReference(in: artists, query: "Same Name"))
+        XCTAssertEqual(ArchiveCreator.exactReference(in: artists, query: "same name · fanbox"), "creator:fanbox:AbC42")
+        XCTAssertEqual(ArchiveCreator.suggestions(in: artists, query: "artist:same").count, 2)
+        XCTAssertNil(NativeProviderAPI.archiveCreatorRoute("creator:fanbox:.."))
+        XCTAssertNil(NativeProviderAPI.archiveCreatorRoute("creator::fanbox:42"))
+    }
+
     func testKemonoRecoverable404ReturnsBoundedLocallyFilteredPosts() async throws {
         let (api, session) = client(); defer { session.invalidateAndCancel() }
         NativeProviderProtocol.log.reset()
@@ -796,7 +831,7 @@ final class NativeProviderAPITests: XCTestCase {
             query: QueryParser.parse("cosplay"), page: 3)
         XCTAssertEqual(page.items.count, 3)
         XCTAssertFalse(page.hasMore ?? true, "A recovered page must not loop its broken cursor")
-        let requested = NativeProviderProtocol.log.snapshot().compactMap(\.url)
+        let requested = NativeProviderProtocol.log.snapshot().compactMap(\.url).filter { $0.path == "/api/v1/posts" }
         XCTAssertEqual(requested.count, 2)
         let fallback = try XCTUnwrap(URLComponents(url: requested[1], resolvingAgainstBaseURL: false))
         XCTAssertNil(fallback.queryItems?.first(where: { $0.name == "q" }))
@@ -815,7 +850,7 @@ final class NativeProviderAPITests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains("Kemono"))
             XCTAssertTrue(error.localizedDescription.contains("site access"))
         }
-        XCTAssertEqual(NativeProviderProtocol.log.snapshot().filter { $0.url?.host == "kemono.cr" }.count, 1,
+        XCTAssertEqual(NativeProviderProtocol.log.snapshot().filter { $0.url?.path == "/api/v1/posts" }.count, 1,
             "Do not hammer an endpoint after an access-denied response")
     }
 

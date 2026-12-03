@@ -13,8 +13,32 @@ struct ArchiveCreator: Codable, Sendable {
     let favorites: Int
     var reference: String { "creator:\(service):\(id)" }
 
-    static func suggestions(in entries: [ArchiveCreator], query: String) -> [TagSuggestion] {
+    static func explicitName(_ query: String) -> String? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("artist:") else { return nil }
+        return String(trimmed.dropFirst("artist:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func exactMatches(in entries: [ArchiveCreator], query: String) -> [ArchiveCreator] {
         let needle = DirectorySearch.normalized(query)
+        guard needle.count >= 2 else { return [] }
+        var seen = Set<String>()
+        return entries.filter { creator in
+            let name = DirectorySearch.normalized(creator.name)
+            let id = DirectorySearch.normalized(creator.id)
+            let service = creator.service.lowercased()
+            guard [name, id, name + service, service + id].contains(needle) else { return false }
+            return seen.insert(creator.reference).inserted
+        }
+    }
+
+    static func exactReference(in entries: [ArchiveCreator], query: String) -> String? {
+        let matches = exactMatches(in: entries, query: query)
+        return matches.count == 1 ? matches.first?.reference : nil
+    }
+
+    static func suggestions(in entries: [ArchiveCreator], query: String) -> [TagSuggestion] {
+        let needle = DirectorySearch.normalized(explicitName(query) ?? query)
         guard needle.count >= 2 else { return [] }
         let ranked = entries.compactMap { creator -> (ArchiveCreator, Int)? in
             let name = DirectorySearch.normalized(creator.name)
@@ -444,8 +468,30 @@ actor QuicktickAPIClient {
         if let running = archivePageTasks[key] { return try await running.value }
         let session = self.session
         let task = Task {
-            try await NativeProviderAPI.archivePosts(session: session, provider: provider,
-                                                      query: query, page: page, immersive: immersive)
+            var resolved = query
+            if !query.included.isEmpty && !query.included.contains(where: {
+                NativeProviderAPI.archiveCreatorRoute($0) != nil
+            }) {
+                let input = query.included.joined(separator: " ")
+                let explicit = ArchiveCreator.explicitName(input)
+                let name = explicit ?? input
+                if DirectorySearch.normalized(name).count >= 2 {
+                    // Plain keyword searches fall back to titles when the
+                    // creator index is unavailable or the name isn't unique.
+                    let directory: [ArchiveCreator]
+                    if explicit != nil { directory = try await self.creators(for: provider) }
+                    else { directory = (try? await self.creators(for: provider)) ?? [] }
+                    if let reference = ArchiveCreator.exactReference(in: directory, query: name) {
+                        resolved.included = [reference]
+                    } else if explicit != nil {
+                        throw APIError.server("Choose a matching artist from the suggestions to search that creator's posts.")
+                    }
+                } else if explicit != nil {
+                    throw APIError.server("Enter at least two characters of the artist's name.")
+                }
+            }
+            return try await NativeProviderAPI.archivePosts(session: session, provider: provider,
+                                                             query: resolved, page: page, immersive: immersive)
         }
         archivePageTasks[key] = task
         defer { archivePageTasks.removeValue(forKey: key) }
@@ -465,7 +511,9 @@ actor QuicktickAPIClient {
     }
 
     private func creatorCacheURL(for provider: Provider) -> URL? {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+        // Injected sessions have their own provider namespace (including tests).
+        guard session === URLSession.shared else { return nil }
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("quicktick-\(provider.rawValue)-creators-v1.json")
     }
 
