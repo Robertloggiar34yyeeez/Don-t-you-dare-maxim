@@ -497,7 +497,12 @@ final class NavigationTests: XCTestCase {
         XCTAssertTrue(app.buttons["inline-play-test:video"].waitForExistence(timeout: 10))
         let full = app.buttons["View full image"].firstMatch
         for _ in 0..<3 { if full.isHittable { break }; app.swipeUp() }
-        XCTAssertTrue(full.isHittable); full.tap()
+        XCTAssertTrue(full.isHittable)
+        let preview = app.otherElements["post-media-test:image"].frame
+        XCTAssertGreaterThan(preview.width, 0)
+        XCTAssertLessThanOrEqual(preview.height, preview.width * 1.5 + 1,
+                                 "A 5:1 comic should show a bounded preview in Home")
+        full.tap()
         let close = app.buttons["Close full image"]
         XCTAssertTrue(close.waitForExistence(timeout: 15))
         let screenshot = XCTAttachment(screenshot: app.screenshot()); screenshot.name = "Full comic with close control"; screenshot.lifetime = .keepAlways; add(screenshot)

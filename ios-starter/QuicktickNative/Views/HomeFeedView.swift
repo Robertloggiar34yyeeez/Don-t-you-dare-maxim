@@ -1050,17 +1050,18 @@ private struct RedgifsNicheBrowserView: View {
     @State private var errorMessage: String?
     @State private var searchText = ""
     @State private var directory: [RedgifsNiche] = []
-    @State private var directoryLoaded = false
+    @State private var directoryQuery: String?
     @State private var searchingDirectory = false
     @State private var directoryError: String?
     @State private var searchRetry = 0
-    private var searching: Bool { !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var directoryTerm: String { DirectorySearch.nicheQuery(searchText) }
+    private var searching: Bool { !directoryTerm.isEmpty }
+    private var hasCurrentResults: Bool { directoryQuery == directoryTerm }
 
     private var filtered: [RedgifsNiche] {
         if searching {
-            let loaded = Dictionary(niches.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            let source = directoryLoaded ? directory.map { loaded[$0.id] ?? $0 } : niches
-            return DirectorySearch.niches(source, matching: searchText)
+            return DirectorySearch.nicheResults(hasCurrentResults ? directory : [],
+                                                loaded: niches, matching: directoryTerm)
         }
         let taste = RedgifsNicheAffinity(liked: Array(store.favorites.values), observed: store.posts)
         return taste.rankNiches(niches)
@@ -1120,7 +1121,7 @@ private struct RedgifsNicheBrowserView: View {
                 .padding(.horizontal, 4)
                 .padding(.top, 8)
                 if searching {
-                    if searchingDirectory || !directoryLoaded && directoryError == nil {
+                    if searchingDirectory || !hasCurrentResults && directoryError == nil {
                         ProgressView("Searching the full niche directory…").padding(18)
                     } else if let directoryError {
                         VStack(spacing: 8) {
@@ -1153,16 +1154,18 @@ private struct RedgifsNicheBrowserView: View {
         .navigationTitle("RedGIFs niches")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "Search niches")
-        .task(id: "\(searching):\(searchRetry)") {
-            guard searching, !directoryLoaded else { searchingDirectory = false; return }
+        .task(id: "\(directoryTerm):\(searchRetry)") {
+            let term = directoryTerm
+            guard !term.isEmpty else { searchingDirectory = false; directoryError = nil; return }
             searchingDirectory = true; directoryError = nil
             do {
-                try await Task.sleep(for: .milliseconds(180))
-                let result = try await store.api.redgifsNicheDirectory()
+                try await Task.sleep(for: .milliseconds(260))
+                let result = try await store.api.searchRedgifsNiches(term)
                 try Task.checkCancellation()
-                directory = result; directoryLoaded = true; searchingDirectory = false
+                guard term == directoryTerm else { return }
+                directory = result; directoryQuery = term; searchingDirectory = false
             } catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled, term == directoryTerm {
                     searchingDirectory = false
                     directoryError = error.localizedDescription
                 }

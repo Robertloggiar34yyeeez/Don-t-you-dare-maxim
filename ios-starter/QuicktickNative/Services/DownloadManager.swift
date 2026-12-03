@@ -214,17 +214,13 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 if preparing[key]?.id == preparationID { preparing.removeValue(forKey: key) }
             }
             do {
-                // Each Hanime transfer needs a newly issued signed playlist.
-                // Catalog previews and an AVPlayer's cached URL are not valid
-                // substitutes for a downloadable video package.
+                // Use a supported first-party catalog stream when one is already
+                // advertised. Resolve a fresh source on retry or if the post only
+                // has a poster or watch-page link.
                 let media: ResolvedMedia
-                // Prefer a legitimately advertised standalone video file on
-                // the first attempt. A retry must still resolve a fresh URL.
-                if post.providerKey == .hanime, !refreshSource, hanimeVariant == 0,
-                   let advertised = URL(string: post.mediaUrl),
-                   HanimeGeneratedAPI.permittedStreamURL(advertised),
-                   ["mp4", "m4v"].contains(advertised.pathExtension.lowercased()) {
-                    media = ResolvedMedia(mediaUrl: advertised.absoluteString, type: "video")
+                if !refreshSource, hanimeVariant == 0,
+                   let advertised = DownloadSourcePolicy.advertisedHanimeMedia(for: post) {
+                    media = advertised
                 } else {
                     media = try await resolveSource(post, refreshSource || post.providerKey == .hanime, hanimeVariant)
                 }
@@ -268,11 +264,14 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     let asset = mediaHeaders.isEmpty ? AVURLAsset(url: url)
                         : AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": mediaHeaders])
                     let configuration = AVAssetDownloadConfiguration(asset: asset, title: record.title)
-                    // Persist the actual preferred video/audio selection rather
-                    // than letting the player choose a new remote rendition.
-                    let selection = try await asset.load(.preferredMediaSelection)
-                    configuration.primaryContentConfiguration.mediaSelections = [selection]
-                    guard isPreparing(key, id: preparationID) else { return }
+                    if post.providerKey != .hanime {
+                        let selection = try await asset.load(.preferredMediaSelection)
+                        configuration.primaryContentConfiguration.mediaSelections = [selection]
+                        guard isPreparing(key, id: preparationID) else { return }
+                    }
+                    // Leaving Hanime's media selection unset lets AVFoundation
+                    // select its defaults inside the actual download. Loading
+                    // preferredMediaSelection first can probe a short-lived URL.
                     let transfer = hlsSession.makeAssetDownloadTask(downloadConfiguration: configuration)
                     task = transfer
                 } else {
@@ -871,7 +870,7 @@ enum HanimeTransferRetryPolicy {
         guard attempts == 0 else { return false }
         let value = reason.lowercased()
         // Never repeat a denied, protected, rate-limited or invalid transfer.
-        return !["403", "401", "429", "451", "forbidden", "unauthorized", "not authorized", "verification", "protected", "not playable", "preview", "webpage", "not a playable", "offline"].contains {
+        return !["403", "401", "429", "451", "forbidden", "unauthorized", "not authorized", "access denied", "verification", "protected", "not playable", "preview", "webpage", "not a playable", "offline"].contains {
             value.contains($0)
         }
     }
@@ -884,6 +883,12 @@ enum OfflineHLSReadiness {
 }
 
 enum DownloadSourcePolicy {
+    static func advertisedHanimeMedia(for post: Post) -> ResolvedMedia? {
+        guard post.providerKey == .hanime else { return nil }
+        let media = ResolvedMedia(mediaUrl: post.mediaUrl, type: post.type)
+        return (try? validate(media: media, for: post)) == nil ? nil : media
+    }
+
     static func validate(media: ResolvedMedia, for post: Post) throws -> (url: URL, isHLS: Bool) {
         guard let url = URL(string: media.mediaUrl), url.scheme == "https" else {
             throw URLError(.badURL)

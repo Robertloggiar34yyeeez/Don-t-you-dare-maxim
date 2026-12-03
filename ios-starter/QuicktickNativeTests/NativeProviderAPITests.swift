@@ -63,6 +63,24 @@ private final class NativeProviderProtocol: URLProtocol, @unchecked Sendable {
         else if ["coomer.st", "kemono.cr"].contains(host), path.hasSuffix("/comments") {
             payload = #"[{"id":"1","author":"Visitor","content":"Amazing post","created_at":"2026-09-01"}]"#
         }
+        else if host == "api.redgifs.com", path == "/v2/niches/search" {
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let page = query.first(where: { $0.name == "page" })?.value
+            let term = query.first(where: { $0.name == "query" })?.value
+            switch term {
+            case "gaming", "private-directory":
+                let status = term == "gaming" ? 404 : 403
+                client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status,
+                    httpVersion: nil, headerFields: [:])!, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocolDidFinishLoading(self); return
+            case "Game & Craft":
+                payload = page == "2"
+                    ? #"{"pages":2,"niches":[{"id":"workshop","name":"Workshop","gifs":21}]}"#
+                    : #"{"pages":2,"niches":[{"id":"gaming","name":"Gaming","gifs":54}]}"#
+            default:
+                payload = #"{"pages":0,"niches":[]}"#
+            }
+        }
         else if host == "api.redgifs.com", path == "/v2/niches" {
             let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
             let number = query.first(where: { $0.name == "page" })?.value ?? "1"
@@ -85,6 +103,18 @@ private final class NativeProviderProtocol: URLProtocol, @unchecked Sendable {
             }
             if path == "/abc/video/forest-portrait" {
                 payload = #"<video><source src='https://media.sb-cd.com/fixture.mp4?token=sample' type='video/mp4'></video>"#
+            } else if path.hasPrefix("/s/responsive+catalog/") {
+                if path == "/s/responsive+catalog/2/" {
+                    payload = #"<a href='/b2/video/next-card' title='Next card'></a><a rel='next' href='/s/unrelated/3/'>Next</a>"#
+                } else {
+                    payload = """
+                    <script type="application/ld+json">
+                    {"@graph":[{"@type":["Thing","https://schema.org/VideoObject"],"url":{"@id":"/a1/video/first-card"},"name":"First card","thumbnail":{"contentUrl":"https://images.sb-cd.com/first.webp"}},{"@type":"VideoObject","url":"/a1/video/first-card","keywords":["portrait"]}]}
+                    </script>
+                    <a href='/c3/video/responsive-card'><img data-srcset='https://images.sb-cd.com/responsive.webp 480w, https://images.sb-cd.com/large.webp 960w' alt='Responsive card'></a>
+                    <a href='/s/responsive%20catalog/2/'>2</a>
+                    """
+                }
             } else if path.hasPrefix("/s/forest+portrait/") {
                 payload = """
                 <script type="application/ld+json">
@@ -495,6 +525,43 @@ final class NativeProviderAPITests: XCTestCase {
         let requests = NativeProviderProtocol.log.snapshot()
         XCTAssertEqual(requests.filter { $0.url?.path == "/v2/niches" }.count, 2)
         XCTAssertFalse(requests.contains { $0.url?.path.hasPrefix("/v2/niches/") == true })
+    }
+
+    func testRedgifsNicheSearchQueriesProviderAndKeepsServerAliases() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        NativeProviderProtocol.log.reset()
+        let term = DirectorySearch.nicheQuery("  Game &   Craft ")
+        XCTAssertEqual(term, "Game & Craft")
+        let matches = try await api.searchRedgifsNiches(term)
+        XCTAssertEqual(matches.map(\.id), ["gaming", "workshop"])
+        let loaded = [RedgifsNiche(id: "gaming", name: "Gaming",
+                                   imageURL: "https://media.redgifs.com/fixture.jpg", postCount: 54)]
+        let rendered = DirectorySearch.nicheResults(matches, loaded: loaded, matching: term)
+        XCTAssertEqual(rendered.map(\.id), ["gaming", "workshop"])
+        XCTAssertEqual(rendered.first?.imageURL, loaded.first?.imageURL)
+        let empty = try await api.searchRedgifsNiches("no match")
+        XCTAssertTrue(empty.isEmpty)
+        let requests = NativeProviderProtocol.log.snapshot().compactMap(\.url)
+        XCTAssertEqual(requests.filter { $0.path == "/v2/niches/search" }.count, 3)
+        XCTAssertFalse(requests.contains { $0.path == "/v2/niches" || $0.path.hasSuffix("/gifs") })
+        XCTAssertTrue(requests.contains { url in
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            return items.contains(URLQueryItem(name: "query", value: term))
+                && items.contains(URLQueryItem(name: "page", value: "2"))
+        })
+    }
+
+    func testRedgifsNicheSearchFallsBackOnlyWhenRouteIsUnavailable() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        let fallback = try await api.searchRedgifsNiches("gaming")
+        XCTAssertEqual(fallback.map(\.id), ["gaming"])
+        NativeProviderProtocol.log.reset()
+        do {
+            _ = try await api.searchRedgifsNiches("private-directory")
+            XCTFail("An access denial must not be hidden by a catalog scan")
+        } catch APIError.providerStatus(.redgifs, 403) {
+            XCTAssertFalse(NativeProviderProtocol.log.snapshot().contains { $0.url?.path == "/v2/niches" })
+        }
     }
 
     func testRedgifsShowAllNichesPaginatesAndUsesRealPopularPosters() async throws {
@@ -1458,6 +1525,22 @@ final class NativeProviderAPITests: XCTestCase {
             included: ["forest/portrait"], excluded: []), page: 2).absoluteString,
             "https://spankbang.com/s/forest%2Fportrait/2/")
         XCTAssertEqual(Provider.identifyPage(post.pageUrl), .spankbang)
+    }
+
+    func testSpankBangSearchReadsStructuredCardsAndNumberedPagination() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        let query = QueryParser.parse("responsive catalog")
+        let first = try await api.posts(provider: .spankbang, query: query, page: 1)
+        XCTAssertEqual(first.items.map(\.id), ["a1", "c3"])
+        XCTAssertEqual(first.items.map(\.thumbUrl), [
+            "https://images.sb-cd.com/first.webp", "https://images.sb-cd.com/responsive.webp"
+        ])
+        XCTAssertEqual(first.items.first?.caption, "First card")
+        XCTAssertEqual(first.items.first?.tags, ["portrait"])
+        XCTAssertEqual(first.hasMore, true)
+        let second = try await api.posts(provider: .spankbang, query: query, page: 2)
+        XCTAssertEqual(second.items.map(\.id), ["b2"])
+        XCTAssertEqual(second.hasMore, false)
     }
 
     func testSpankBangAccessDenialDoesNotRetryThroughAnotherHost() async throws {

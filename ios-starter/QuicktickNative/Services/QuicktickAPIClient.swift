@@ -248,17 +248,48 @@ actor QuicktickAPIClient {
             credentials: credentials, token: token)
     }
 
-    func redgifsNichesPage(page: Int, limit: Int = 24, includeArtwork: Bool = true) async throws -> RedgifsNichePage {
+    func redgifsNichesPage(page: Int, limit: Int = 24, includeArtwork: Bool = true,
+                          matching: String? = nil) async throws -> RedgifsNichePage {
         let token = try await redgifsAuth.value(session: session)
         do {
             return try await NativeProviderAPI.redgifsNichesPage(session: session, token: token,
-                                                                 page: page, limit: limit, includeArtwork: includeArtwork)
+                                                                 page: page, limit: limit, includeArtwork: includeArtwork,
+                                                                 matching: matching)
         } catch APIError.providerStatus(.redgifs, 401) {
             await redgifsAuth.invalidate(expecting: token)
             let refreshed = try await redgifsAuth.value(session: session)
             return try await NativeProviderAPI.redgifsNichesPage(session: session, token: refreshed,
-                                                                 page: page, limit: limit, includeArtwork: includeArtwork)
+                                                                 page: page, limit: limit, includeArtwork: includeArtwork,
+                                                                 matching: matching)
         }
+    }
+
+    // Query the server's niche index instead of scanning the entire catalog
+    // for every new search. Keep this separate from clip/keyword search.
+    func searchRedgifsNiches(_ search: String) async throws -> [RedgifsNiche] {
+        let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !DirectorySearch.normalized(term).isEmpty else { return [] }
+        var matches: [RedgifsNiche] = []
+        var seen = Set<String>()
+        for page in 1...1000 {
+            try Task.checkCancellation()
+            let result: RedgifsNichePage
+            do {
+                result = try await redgifsNichesPage(page: page, limit: 32, includeArtwork: false, matching: term)
+            } catch APIError.providerStatus(.redgifs, let status)
+                where page == 1 && [404, 405, 501].contains(status) {
+                // Older API deployments may not expose niche search. Never
+                // use catalog fallback to get around a denial or rate limit.
+                return DirectorySearch.niches(try await redgifsNicheDirectory(), matching: term)
+            }
+            let fresh = result.items.filter { seen.insert($0.id).inserted }
+            matches.append(contentsOf: fresh)
+            if !result.hasMore { return matches }
+            guard !fresh.isEmpty else {
+                throw APIError.server("RedGIFs repeated a page of niche results. Retry search.")
+            }
+        }
+        throw APIError.server("RedGIFs returned more niche search pages than supported.")
     }
 
     // Search the provider directory independently of the visible gallery.

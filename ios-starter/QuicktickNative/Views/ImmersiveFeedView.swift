@@ -1308,6 +1308,7 @@ struct CachedMediaImage: View {
     var fill = false
     var placeholderTitle = ""
     var placeholderProvider = ""
+    var onPrimaryDecoded: ((DecodedMediaImage) -> Void)?
     var onDecoded: ((DecodedMediaImage) -> Void)?
     @State private var decoded: DecodedMediaImage?
     @State private var previewDecoded: DecodedMediaImage?
@@ -1353,7 +1354,13 @@ struct CachedMediaImage: View {
             if decoded == nil, let cached = await MediaImagePipeline.shared.cachedPreview(raw: url), !Task.isCancelled {
                 decoded = cached
             }
-            do { let image = try await MediaImagePipeline.shared.image(raw: url, pixels: pixels, comicPreview: comic); try Task.checkCancellation(); decoded = image; onDecoded?(image) }
+            do {
+                let image = try await MediaImagePipeline.shared.image(raw: url, pixels: pixels, comicPreview: comic)
+                try Task.checkCancellation()
+                decoded = image
+                onPrimaryDecoded?(image)
+                onDecoded?(image)
+            }
             catch { if !Task.isCancelled { failed = true } }
         }
         .task(id: "\(url):\(preview):\(alternatives.joined(separator: "|"))") {

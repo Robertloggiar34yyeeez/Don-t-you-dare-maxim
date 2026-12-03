@@ -30,6 +30,7 @@ struct PostCardView: View {
     @State private var pendingVideoFullscreen = false
     @State private var player: AVPlayer?
     @State private var gifURL: URL?
+    @State private var measuredHomeSize: CGSize?
     @State private var ready = false
     private var shouldSkipIntro: Bool {
         !offline && VideoIntroPolicy.enabled(provider: post.provider, pornhub: skipVideoIntros,
@@ -50,17 +51,26 @@ struct PostCardView: View {
     private var isWebsitePost: Bool { post.providerKey == .hhaven && post.type.lowercased() == "web" }
     private var cardRadius: CGFloat { fullBleed && !AppTheme.isDeSlopified ? 0 : AppTheme.cardRadius }
     private var mediaSize: CGSize {
-        // Reserve the final card bounds from stable post metadata. Delayed
-        // thumbnail/GIF/video dimensions must not resize a visible feed row.
         let kind = post.type.lowercased()
         let defaultAspect: CGFloat = kind == "video" || kind == "web" ? 16 / 9 : (kind == "gif" ? 1 : 4 / 3)
+        if fullBleed {
+            // Reserve bounds from catalog metadata where available. For posts
+            // without dimensions, replace the placeholder with the first
+            // measured size, then retain it through playback/tab changes.
+            let source = post.nativeSize ?? measuredHomeSize
+            return MediaSizing.feedCard(aspect: source.map { $0.width / $0.height } ?? defaultAspect,
+                                        available: available, isStillImage: kind == "image")
+        }
         let aspect = (post.nativeSize.map {
             !offline && kind == "image" && $0.height > $0.width * 4
                 ? CGFloat(2) / 3 : $0.width / $0.height
         }) ?? defaultAspect
-        return fullBleed
-            ? MediaSizing.feedCard(aspect: aspect, available: available)
-            : MediaSizing.size(native: post.nativeSize, aspect: aspect, available: available)
+        return MediaSizing.size(native: post.nativeSize, aspect: aspect, available: available)
+    }
+    private func noteHomeMediaSize(_ size: CGSize) {
+        guard fullBleed, post.nativeSize == nil, measuredHomeSize == nil,
+              size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return }
+        measuredHomeSize = size
     }
     private var playbackTaskID: String {
         "\(store.inlinePlaybackID ?? ""): \(store.pausedPlaybackID ?? ""): \(store.isForeground): \(store.isStudioPresented): \(store.activeTab): \(offline ? "offline" : store.feedRevision.uuidString):\(store.isManualVisualScanRunning):\(autoplayVideos):\(skipVideoIntros):\(skipHavenIntros):\(skipHanimeIntros):\(mediaStreamRetry):\(manualPlaybackRequested)"
@@ -130,6 +140,9 @@ struct PostCardView: View {
             // An inactive card has no player and must not receive synthetic
             // Just() emissions whenever its parent recomputes during scroll.
             .onReceive((player?.publisher(for: \.timeControlStatus).eraseToAnyPublisher()) ?? Empty<AVPlayer.TimeControlStatus, Never>(completeImmediately: false).eraseToAnyPublisher()) { playing = $0 == .playing }
+            .onReceive((player?.currentItem?.publisher(for: \.presentationSize).eraseToAnyPublisher()) ?? Empty<CGSize, Never>().eraseToAnyPublisher()) { size in
+                noteHomeMediaSize(size)
+            }
             .onReceive((player?.currentItem?.publisher(for: \.status).eraseToAnyPublisher()) ?? Empty<AVPlayerItem.Status, Never>(completeImmediately: false).eraseToAnyPublisher()) { status in
                 if status == .failed {
                     playing = false
@@ -337,13 +350,21 @@ struct PostCardView: View {
                         .opacity(ready && introReady ? 1 : 0)
                 }.frame(width: mediaSize.width, height: mediaSize.height).clipped()
             } else if let gifURL {
-                AnimatedGIFSurface(url: gifURL, playing: playing, naturalAspect: true)
+                AnimatedGIFSurface(url: gifURL, playing: playing, naturalAspect: true,
+                                   onSize: noteHomeMediaSize)
             } else if post.type.lowercased() == "image" {
                 // The source image remains available for full-screen viewing.
                 // A 3x card decode produced ~16 MB textures on iPad and
                 // evicted adjacent previews from the shared 32 MB cache.
                 CachedMediaImage(url: post.cardPreviewURL, preview: post.previewUrl == post.cardPreviewURL ? post.thumbUrl : post.previewUrl,
-                                 pixels: min(1280, Int(mediaSize.width * 2)), comic: true, fill: !offline) { decoded in
+                                 pixels: min(1280, Int((fullBleed ? available.width : mediaSize.width) * 2)),
+                                 comic: true, fill: !offline && !fullBleed,
+                                 onPrimaryDecoded: { decoded in
+                    // The decoded image reflects EXIF rotation. For a comic,
+                    // use the strip's native dimensions to classify its preview.
+                    noteHomeMediaSize(decoded.comic ? decoded.nativeSize
+                        : CGSize(width: decoded.image.width, height: decoded.image.height))
+                }) { decoded in
                     store.notePreviewFingerprint(post, hash: decoded.perceptualHash)
                 }
             } else { PosterView(post: post) { store.notePreviewFingerprint(post, hash: $0.perceptualHash) } }
@@ -516,8 +537,6 @@ struct PostCardView: View {
                 }
             }
             player = p; preparing = false
-            // Playback metadata may arrive seconds later; card geometry stays
-            // fixed so the LazyVStack never jumps while a video starts.
             if store.pausedPlaybackID != post.stableID, store.activeTab == 0 { store.recordImpression(post) }
             while !Task.isCancelled, store.inlinePlaybackID == post.stableID, store.activeTab == playbackTab, store.isForeground {
                 do { try await Task.sleep(for: .seconds(1)) } catch { break }

@@ -128,6 +128,28 @@ final class PersistenceTests: XCTestCase {
             mediaUrl: "https://hanime.tv/hls/poster.webp", type: "hls"), for: post))
     }
 
+    func testHanimeUsesAdvertisedFirstPartyHLSOrVideoButNeverPosterOrWatchPage() throws {
+        var post = Post(key: "hanime:fixture", id: "fixture", provider: "Hanime", type: "video")
+        for (address, expectsHLS) in [
+            ("https://hanime.tv/hls/episode?token=fixture", true),
+            ("https://cdn.hanime.tv/videos/episode.m3u8", true),
+            ("https://cdn.hanime.tv/videos/episode.mp4", false)
+        ] {
+            post.mediaUrl = address
+            let media = try XCTUnwrap(DownloadSourcePolicy.advertisedHanimeMedia(for: post))
+            XCTAssertEqual(media.mediaUrl, address)
+            XCTAssertEqual(try DownloadSourcePolicy.validate(media: media, for: post).isHLS, expectsHLS)
+        }
+        for address in [
+            "https://cdn.hanime.tv/poster.webp",
+            "https://hanime.tv/videos/hentai/episode",
+            "https://example.test/episode.m3u8"
+        ] {
+            post.mediaUrl = address
+            XCTAssertNil(DownloadSourcePolicy.advertisedHanimeMedia(for: post))
+        }
+    }
+
     func testHanimeCancellationAllowsImmediateRetryDuringResolution() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -177,6 +199,7 @@ final class PersistenceTests: XCTestCase {
         XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "Network connection lost", attempts: 1))
         XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "HTTP 403", attempts: 0))
         XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "HTTP 451", attempts: 0))
+        XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "Access denied", attempts: 0))
         XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "Offline HLS verification failed", attempts: 0))
     }
 

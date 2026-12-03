@@ -4,7 +4,7 @@
 
 ![Version](https://img.shields.io/badge/version-1.0-8b5cf6) ![iOS](https://img.shields.io/badge/iOS-17%2B-2563eb) ![Build](https://github.com/Robertloggiar34yyeeez/QuickTick/actions/workflows/ios.yml/badge.svg?branch=main)
 
-**Current development version:** v1.2 (build 38). The previously verified v0.9.9 (build 29) source was merged into `main` on October 25, 2026. Its [successful iOS workflow](https://github.com/Robertloggiar34yyeeez/QuickTick/actions/runs/40188749487) built an unsigned IPA and completed its automated iPhone/iPad tests. Real-device performance, model compatibility and external content availability vary and are not guaranteed by CI.
+**Current development version:** v1.2 (build 39). The previously verified v0.9.9 (build 29) source was merged into `main` on October 25, 2026. Its [successful iOS workflow](https://github.com/Robertloggiar34yyeeez/QuickTick/actions/runs/40188749487) built an unsigned IPA and completed its automated iPhone/iPad tests. Real-device performance, model compatibility and external content availability vary and are not guaranteed by CI.
 
 ## Screenshots
 

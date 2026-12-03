@@ -8,6 +8,24 @@ enum DirectorySearch {
             .filter { $0.isLetter || $0.isNumber }
     }
 
+    static func nicheQuery(_ text: String) -> String {
+        guard !normalized(text).isEmpty else { return "" }
+        return text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// Keep confirmed provider matches, including aliases not present in the
+    /// visible title, and supplement them with already-loaded local matches.
+    static func nicheResults(_ remote: [RedgifsNiche], loaded: [RedgifsNiche],
+                             matching query: String) -> [RedgifsNiche] {
+        let local = Dictionary(loaded.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let combined = remote.map { item in
+            guard item.imageURL.isEmpty, let saved = local[item.id], !saved.imageURL.isEmpty else { return item }
+            return RedgifsNiche(id: item.id, name: item.name, imageURL: saved.imageURL, postCount: item.postCount)
+        } + niches(loaded, matching: query)
+        var seen = Set<String>()
+        return combined.filter { seen.insert($0.id).inserted }
+    }
+
     static func niches(_ entries: [RedgifsNiche], matching query: String) -> [RedgifsNiche] {
         let needle = normalized(query)
         guard !needle.isEmpty else { return entries }

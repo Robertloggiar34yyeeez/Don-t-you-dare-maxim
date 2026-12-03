@@ -477,9 +477,6 @@ final class FeedReliabilityTests: XCTestCase {
         let video = MediaSizing.feedCard(aspect: 16.0 / 9.0, available: phone)
         XCTAssertEqual(video.width, 390)
         XCTAssertEqual(video.width / video.height, 16.0 / 9.0, accuracy: 0.001)
-        let tall = MediaSizing.feedCard(aspect: 0.125, available: phone)
-        XCTAssertEqual(tall.width, 390)
-        XCTAssertLessThanOrEqual(tall.height, 560)
         let tablet = MediaSizing.feedCard(aspect: 16.0 / 9.0,
                                           available: CGSize(width: 1024, height: 1200))
         XCTAssertEqual(tablet.width, 680)
@@ -488,6 +485,26 @@ final class FeedReliabilityTests: XCTestCase {
         XCTAssertLessThanOrEqual(landscape.height, 322 * 0.72)
         XCTAssertEqual(landscape.width / landscape.height, 16.0 / 9.0, accuracy: 0.001)
         XCTAssertLessThan(landscape.width, 680, "Short landscape screens must not clip wide video")
+    }
+
+    func testHomePreservesOriginalAspectExceptForLongStillImages() {
+        for viewport in [CGSize(width: 390, height: 800),
+                         CGSize(width: 1024, height: 1200),
+                         CGSize(width: 874, height: 322)] {
+            for aspect in [CGFloat(16) / 9, 1, CGFloat(9) / 16, 0.25] {
+                for still in [true, false] {
+                    let card = MediaSizing.feedCard(aspect: aspect, available: viewport, isStillImage: still)
+                    XCTAssertEqual(card.width / card.height, aspect, accuracy: 0.001)
+                    XCTAssertLessThanOrEqual(card.height, viewport.height)
+                }
+            }
+            let strip = MediaSizing.feedCard(aspect: 0.125, available: viewport, isStillImage: true)
+            XCTAssertEqual(strip.width, min(680, viewport.width))
+            XCTAssertLessThanOrEqual(strip.height, strip.width * 1.5)
+            let motion = MediaSizing.feedCard(aspect: 0.125, available: viewport)
+            XCTAssertEqual(motion.width / motion.height, 0.125, accuracy: 0.001,
+                           "A narrow GIF or video is never cropped like a comic")
+        }
     }
 
     func testHomeFiltersExplicitKeywordBansFromCaptionsAndCreators() {

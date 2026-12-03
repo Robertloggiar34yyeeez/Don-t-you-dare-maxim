@@ -610,13 +610,21 @@ enum NativeProviderAPI {
     }
 
     static func redgifsNichesPage(session: URLSession, token: String,
-                                 page: Int = 1, limit: Int = 24, includeArtwork: Bool = true) async throws -> RedgifsNichePage {
+                                 page: Int = 1, limit: Int = 24, includeArtwork: Bool = true,
+                                 matching: String? = nil) async throws -> RedgifsNichePage {
         guard (1...1000).contains(page), (1...32).contains(limit) else { throw APIError.invalidResponse }
+        var parameters = [URLQueryItem(name: "page", value: String(page)),
+                          .init(name: "count", value: String(limit))]
+        if let matching { parameters.append(.init(name: "query", value: matching)) }
+        let path = matching == nil ? "niches" : "niches/search"
         let response = try object(await data(session: session,
-            url: url("https://api.redgifs.com/v2/niches",
-                [.init(name: "page", value: String(page)), .init(name: "count", value: String(limit))]),
+            url: url("https://api.redgifs.com/v2/\(path)", parameters),
             provider: .redgifs, headers: redgifsHeaders(token: token)))
-        let entries = rows(response["niches"] ?? response["items"])
+        // A missing results array is a schema error, not a successful empty
+        // directory. Do not cache it as "no matching niches."
+        guard let entries = (response["niches"] ?? response["items"]) as? [[String: Any]] else {
+            throw APIError.invalidResponse
+        }
         var chosen: [RedgifsNiche] = [], seen = Set<String>()
         for item in entries {
             let slug = text(item["slug"] ?? item["id"]).lowercased()
@@ -2211,7 +2219,7 @@ enum SpankBangPublicCatalog {
             components.path = page == 1 ? "/" : "/videos/\(page)/"
         } else {
             // A query is one path segment, never another route or host.
-            let unreserved = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_~"))
+            let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~")
             let keyword = String(words.prefix(256)).split(separator: " ").compactMap {
                 String($0).addingPercentEncoding(withAllowedCharacters: unreserved)
             }.joined(separator: "+")
@@ -2231,7 +2239,8 @@ enum SpankBangPublicCatalog {
         guard !items.isEmpty || noMatches else {
             throw APIError.server("SpankBang did not return a readable public video catalog. Open the source in your browser to check access.")
         }
-        let next = page < 100 && !items.isEmpty && hasNextPage(html, address: address)
+        let nextAddress = page < 100 ? try catalogURL(query: query, page: page + 1) : nil
+        let next = !items.isEmpty && nextAddress.map { hasNextPage(html, address: address, expected: $0) } == true
         return NativeProviderAPI.page(items, hasMore: next, query: query, immersive: immersive)
     }
 
@@ -2240,18 +2249,23 @@ enum SpankBangPublicCatalog {
         var ordered: [String] = []
         var posts: [String: Post] = [:]
         for object in linkedData(html) {
-            let kind = NativeProviderAPI.text(object["@type"]).lowercased()
-            guard kind == "videoobject",
-                  let watch = [object["url"], (object["mainEntityOfPage"] as? [String: Any])?["@id"] ??
-                    object["mainEntityOfPage"], object["@id"]]
-                    .compactMap({ watchURL(NativeProviderAPI.text($0)) }).first else { continue }
+            guard isVideoObject(object),
+                  let watch = [object["url"], object["mainEntityOfPage"], object["@id"]]
+                    .flatMap({ schemaURLs($0) }).compactMap({ watchURL($0) }).first else { continue }
             let title = NativeProviderAPI.text(object["name"])
-            let images = ([NativeProviderAPI.text(object["thumbnailUrl"])] + NativeProviderAPI.strings(object["thumbnailUrl"]))
-                .compactMap { mediaURL($0, video: false)?.absoluteString }
+            let images = [object["thumbnailUrl"], object["thumbnail"], object["image"]]
+                .flatMap { schemaURLs($0) }.compactMap { mediaURL($0, video: false)?.absoluteString }
             var post = makePost(watch, title: title, image: images.first ?? "")
             post.tags = NativeProviderAPI.strings(object["keywords"])
             post.category = NativeProviderAPI.strings(object["genre"]).first
-            if posts[post.id] == nil { ordered.append(post.id) }
+            if let existing = posts[post.id] {
+                if post.caption?.isEmpty != false { post.caption = existing.caption }
+                if post.thumbUrl.isEmpty { post.thumbUrl = existing.thumbUrl; post.previewUrl = existing.previewUrl }
+                if post.tags.isEmpty { post.tags = existing.tags }
+                if post.category == nil { post.category = existing.category }
+            } else {
+                ordered.append(post.id)
+            }
             posts[post.id] = post
         }
         for anchor in anchors.prefix(2_000) {
@@ -2259,9 +2273,12 @@ enum SpankBangPublicCatalog {
                   let watch = watchURL(href) else { continue }
             let opening = String(anchor[...tag])
             let imageTag = NativeProviderAPI.matches(anchor, #"(?is)<img\b[^>]*>"#, group: 0).first ?? ""
-            let image = ["data-src", "data-original", "src"].compactMap {
-                attribute(imageTag, $0).flatMap { mediaURL($0, video: false)?.absoluteString }
-            }.first ?? ""
+            let directImages = ["data-src", "data-original", "data-thumb"].compactMap { attribute(imageTag, $0) }
+            let responsiveImages = ["data-srcset", "srcset"].compactMap { attribute(imageTag, $0) }
+                .flatMap { $0.split(separator: ",") }
+                .compactMap { $0.split(whereSeparator: \.isWhitespace).first.map(String.init) }
+            let image = (directImages + responsiveImages + [attribute(imageTag, "src")].compactMap { $0 })
+                .compactMap { mediaURL($0, video: false)?.absoluteString }.first ?? ""
             let text = String(anchor[anchor.index(after: tag)...])
                 .replacingOccurrences(of: #"<[^>]*>"#, with: " ", options: .regularExpression)
             let title = [attribute(opening, "title"), attribute(imageTag, "alt"), decode(text)]
@@ -2289,10 +2306,8 @@ enum SpankBangPublicCatalog {
     }
 
     static func declaredVideo(_ html: String) -> ResolvedMedia? {
-        let objects = linkedData(html).filter { NativeProviderAPI.text($0["@type"]).lowercased() == "videoobject" }
-        let declared = objects.flatMap { object in
-            [NativeProviderAPI.text(object["contentUrl"])] + NativeProviderAPI.strings(object["contentUrl"])
-        }
+        let objects = linkedData(html).filter(isVideoObject)
+        let declared = objects.flatMap { schemaURLs($0["contentUrl"]) }
         let player = NativeProviderAPI.matches(html, #"(?is)<video\b[^>]*>.*?</video\s*>"#, group: 0)
             .flatMap { NativeProviderAPI.matches($0, #"(?is)<(?:source|video)\b[^>]*>"#, group: 0) }
             .compactMap { attribute($0, "src") }
@@ -2363,13 +2378,40 @@ enum SpankBangPublicCatalog {
         return nodes
     }
 
-    private static func hasNextPage(_ html: String, address: URL) -> Bool {
-        NativeProviderAPI.matches(html, #"(?is)<(?:a|link)\b[^>]*>"#, group: 0).contains { tag in
+    private static func isVideoObject(_ object: [String: Any]) -> Bool {
+        NativeProviderAPI.strings(object["@type"]).contains { type in
+            let key = type.lowercased()
+            return key == "videoobject" || key == "https://schema.org/videoobject" || key == "http://schema.org/videoobject"
+        }
+    }
+
+    private static func schemaURLs(_ entry: Any?) -> [String] {
+        let values = entry as? [Any] ?? [entry].compactMap { $0 }
+        return values.prefix(12).flatMap { value -> [String] in
+            if let url = value as? String { return [url] }
+            guard let object = value as? [String: Any] else { return [] }
+            return ["contentUrl", "url", "@id"].compactMap { object[$0] as? String }
+        }
+    }
+
+    private static func hasNextPage(_ html: String, address: URL, expected: URL) -> Bool {
+        // A numbered link to the next page is enough; generic "next" links
+        // (e.g. a carousel or a different query) must not promise a new page.
+        let expectedPath = URLComponents(url: expected, resolvingAgainstBaseURL: false)?.percentEncodedPath
+        return NativeProviderAPI.matches(html, #"(?is)<(?:a|link)\b[^>]*>"#, group: 0).contains { tag in
             guard let link = attribute(tag, "href"), let url = URL(string: link, relativeTo: address)?.absoluteURL,
                   url.scheme == "https", let host = url.host?.lowercased(), siteHosts.contains(host),
-                  url != address else { return false }
-            return attribute(tag, "rel")?.lowercased().split(separator: " ").contains("next") == true ||
-                attribute(tag, "aria-label")?.lowercased() == "next page"
+                  url.user == nil, url.password == nil, url.port == nil,
+                  let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+                  let expectedPath else { return false }
+            func normalized(_ path: String) -> [String] {
+                // Work segment by segment so an escaped slash remains data.
+                path.split(separator: "/").map {
+                    let segment = String($0).replacingOccurrences(of: "+", with: "%20")
+                    return segment.removingPercentEncoding ?? segment
+                }
+            }
+            return normalized(path) == normalized(expectedPath)
         }
     }
 
