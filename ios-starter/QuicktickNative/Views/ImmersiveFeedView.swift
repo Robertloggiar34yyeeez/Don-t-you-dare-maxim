@@ -1235,6 +1235,7 @@ private struct ImmersiveDownloadControl: View {
     let post: Post
     let active: Bool
     @State private var showError = false
+    @State private var showWebsiteDownload = false
     @State private var taps = 0
     private var record: DownloadRecord? { manager.records.first { $0.key == post.stableID } }
     private var status: String {
@@ -1250,7 +1251,10 @@ private struct ImmersiveDownloadControl: View {
     var body: some View {
         Button {
             taps += 1
-            if record?.isHanimeProtectedOfflineFailure == true { showError = true }
+            if HanimeGeneratedAPI.watchURL(for: post) != nil,
+               record == nil || record?.state == .failed || record?.state == .cancelled {
+                showWebsiteDownload = true
+            } else if record?.isHanimeProtectedOfflineFailure == true { showError = true }
             else if let record, record.state == .paused { manager.resume(record) }
             else if let record, record.state == .failed || record.state == .cancelled { manager.retry(record) }
             else { manager.download(post) }
@@ -1267,6 +1271,9 @@ private struct ImmersiveDownloadControl: View {
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: status)
             .sensoryFeedback(.selection, trigger: taps)
             .accessibilityIdentifier(active ? "immersive-Download" : "inactive-Download-\(post.stableID)")
+            .sheet(isPresented: $showWebsiteDownload) {
+                HanimeWebsiteDownloadSheet(manager: manager, post: post)
+            }
             .alert("Download failed", isPresented: $showError) {
                 if record?.isHanimeProtectedOfflineFailure == true {
                     if let source = record?.hanimeSourceURL { Button("Open Hanime") { openURL(source) } }

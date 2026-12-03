@@ -1973,9 +1973,9 @@ struct ShowsGridLayout {
 
 private struct EpisodeDownloadButton: View {
     @ObservedObject var manager: DownloadManager
-    @Environment(\.openURL) private var openURL
     let post: Post
     @State private var showError = false
+    @State private var showWebsiteDownload = false
     private var record: DownloadRecord? { manager.records.first { $0.key == post.stableID } }
     private var symbol: String {
         if record?.isHanimeProtectedOfflineFailure == true { return "lock" }
@@ -1989,7 +1989,10 @@ private struct EpisodeDownloadButton: View {
     }
     var body: some View {
         Button {
-            if record?.isHanimeProtectedOfflineFailure == true {
+            if HanimeGeneratedAPI.watchURL(for: post) != nil,
+               record == nil || record?.state == .failed || record?.state == .cancelled {
+                showWebsiteDownload = true
+            } else if record?.isHanimeProtectedOfflineFailure == true {
                 showError = true
             } else if let record {
                 switch record.state {
@@ -2019,10 +2022,14 @@ private struct EpisodeDownloadButton: View {
             ? "Offline license unavailable" : (record?.state.rawValue ?? "Not downloaded"))
         .accessibilityIdentifier("episode-download-\(post.stableID)")
         .onChange(of: record?.state) { _, state in if state == .failed { showError = true } }
+        .sheet(isPresented: $showWebsiteDownload) {
+            HanimeWebsiteDownloadSheet(manager: manager, post: post)
+        }
         .alert("Download failed", isPresented: $showError) {
-            if record?.isHanimeProtectedOfflineFailure == true {
-                if let source = record?.hanimeSourceURL { Button("Open Hanime") { openURL(source) } }
-            } else {
+            if HanimeGeneratedAPI.watchURL(for: post) != nil {
+                Button("Download on Hanime") { showWebsiteDownload = true }
+            }
+            if record?.isHanimeProtectedOfflineFailure != true {
                 Button("Retry") { if let record { manager.retry(record) } }
             }
             Button("OK", role: .cancel) {}

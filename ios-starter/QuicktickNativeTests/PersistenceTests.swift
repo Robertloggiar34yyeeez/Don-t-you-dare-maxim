@@ -68,6 +68,36 @@ final class PersistenceTests: XCTestCase {
         XCTAssertFalse(remoteValid)
     }
 
+    @MainActor func testHanimeWebsiteImportRejectsNonVideoAndPersistsLocalClip() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let fake = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.removeItem(at: fake)
+        }
+        let manager = DownloadManager(resolver: MediaResolver(api: QuicktickAPIClient()), directory: directory)
+        var post = Post(key: "hanime:sample", id: "sample", provider: "Hanime",
+                        pageUrl: "https://hanime.tv/videos/hentai/sample", type: "video")
+        post.caption = "Sample episode"
+        try Data([0xFF, 0xD8, 0xFF]).write(to: fake)
+        do {
+            try await manager.importHanimeWebsiteVideo(fake, for: post)
+            XCTFail("A renamed image must not be added to Downloads.")
+        } catch { XCTAssertTrue(manager.records.isEmpty) }
+
+        let posts = try await UITestMediaFactory.shared.posts(sort: "recommended")
+        let clip = try XCTUnwrap(URL(string: posts[0].mediaUrl))
+        try await manager.importHanimeWebsiteVideo(clip, for: post)
+        let record = try XCTUnwrap(manager.records.first)
+        XCTAssertEqual(record.state, .complete)
+        XCTAssertEqual(record.title, "Sample episode")
+        XCTAssertEqual(record.offlinePost?.stableID, post.stableID)
+        XCTAssertNotEqual(record.localMediaPath, clip.path)
+        XCTAssertNotNil(record.exportURL)
+        let restored = DownloadManager(resolver: MediaResolver(api: QuicktickAPIClient()), directory: directory)
+        XCTAssertEqual(restored.records.first?.offlinePost?.stableID, post.stableID)
+    }
+
     func testLocalMediaDimensionsPersistIntoOfflinePost() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
         try Data([0, 1, 2]).write(to: file)

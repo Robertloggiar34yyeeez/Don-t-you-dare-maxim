@@ -598,6 +598,7 @@ private struct FeedDownloadControl: View {
     @State private var statusLoaded = false
     @State private var protectedOffline = false
     @State private var showOfflineLimit = false
+    @State private var showWebsiteDownload = false
     private var record: DownloadRecord? { manager.records.first { $0.key == post.stableID } }
     private var currentState: DownloadState? {
         statusLoaded ? status : record?.state
@@ -620,7 +621,10 @@ private struct FeedDownloadControl: View {
             // Resolve the current record on tap; a card can scroll offscreen
             // and return after a background transfer changes state.
             let record = self.record
-            if record?.isHanimeProtectedOfflineFailure == true { showOfflineLimit = true }
+            if HanimeGeneratedAPI.watchURL(for: post) != nil,
+               record == nil || record?.state == .failed || record?.state == .cancelled {
+                showWebsiteDownload = true
+            } else if record?.isHanimeProtectedOfflineFailure == true { showOfflineLimit = true }
             else if let record, record.state == .paused { manager.resume(record) }
             else if let record, (record.state == .failed || record.state == .cancelled) { manager.retry(record) }
             else if record?.state != .queued && record?.state != .downloading && record?.state != .complete {
@@ -652,6 +656,9 @@ private struct FeedDownloadControl: View {
         .accessibilityIdentifier("card-download-\(post.stableID)")
         .onAppear(perform: syncStatus)
         .onReceive(manager.catalogDidChange) { syncStatus() }
+        .sheet(isPresented: $showWebsiteDownload) {
+            HanimeWebsiteDownloadSheet(manager: manager, post: post)
+        }
         .alert("Offline download unavailable", isPresented: $showOfflineLimit) {
             if let url = record?.hanimeSourceURL { Button("Open Hanime") { openURL(url) } }
             Button("OK", role: .cancel) {}

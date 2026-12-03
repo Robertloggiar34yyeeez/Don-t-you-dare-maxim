@@ -340,6 +340,70 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         stopWork(record.key)
         update(record.key) { $0.state = .cancelled }
     }
+    /// Imports a local file the user selected after using the website's own
+    /// download flow. This never resolves a remote URL or an HLS playlist.
+    func importHanimeWebsiteVideo(_ source: URL, for post: Post) async throws {
+        let key = post.stableID
+        let previous = records.first { $0.key == key }
+        guard HanimeGeneratedAPI.watchURL(for: post) != nil else {
+            throw APIError.server("A Hanime episode is required.")
+        }
+        guard !metadataFailed, tasks[key] == nil, preparing[key] == nil, !deleting.contains(key),
+              previous?.state != .complete, verifying.insert(key).inserted else {
+            throw APIError.server("This episode already has a saved file or a transfer in progress.")
+        }
+        defer { verifying.remove(key) }
+        let ext = source.pathExtension.lowercased()
+        guard source.isFileURL, ["mp4", "m4v", "mov"].contains(ext) else {
+            throw APIError.server("Choose a downloaded MP4, M4V, or MOV file.")
+        }
+        let directory = root.appendingPathComponent(Self.safeName(key), isDirectory: true)
+        let destination = directory.appendingPathComponent("media-" + UUID().uuidString + "." + ext)
+        var keepDestination = false
+        defer { if !keepDestination { try? FileManager.default.removeItem(at: destination) } }
+        try await Task.detached(priority: .utility) {
+            let scoped = source.startAccessingSecurityScopedResource()
+            defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+            let info = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard info.isRegularFile == true, info.isSymbolicLink != true else { throw URLError(.badURL) }
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: source, to: destination)
+        }.value
+        try Task.checkCancellation()
+        guard await Self.verifyStandaloneVideo(destination) else {
+            throw APIError.server("This file is not a self-contained playable video. Choose the file saved by Hanime’s Download button.")
+        }
+        let dimensions = await Self.localMediaDimensions(destination, type: "video")
+        let bytes = await DownloadSizeReader.shared.bytes(at: destination)
+        try Task.checkCancellation()
+        guard !deleting.contains(key), records.first(where: { $0.key == key }) == previous else {
+            throw APIError.server("The download changed during import. Try again.")
+        }
+        var record = DownloadRecord(key: key, provider: post.provider, postID: post.id,
+            title: post.displayTitle ?? previous?.title ?? post.id, tags: post.tags,
+            thumbnailRemoteURL: post.hanimeEpisodeArtwork(showPoster: ""),
+            thumbnailLocalPath: previous?.thumbnailLocalPath, localMediaPath: destination.path,
+            kind: .file, state: .complete, progress: 1, createdAt: .now)
+        record.mediaType = "video"
+        record.pageURL = post.pageUrl
+        record.videoValidationVersion = DownloadRecord.standaloneVideoValidationVersion
+        record.fileSize = bytes
+        if let dimensions { record.mediaWidth = Double(dimensions.width); record.mediaHeight = Double(dimensions.height) }
+        if record.thumbnailRemoteURL.isEmpty { record.thumbnailRemoteURL = previous?.thumbnailRemoteURL ?? "" }
+        upsert(record)
+        guard !metadataFailed else {
+            records.removeAll { $0.key == key }
+            if let previous { records = Self.newestFirst(records + [previous]) }
+            catalogDidChange.send()
+            throw APIError.server("QuickTick couldn’t save the imported file to Downloads.")
+        }
+        keepDestination = true
+        if let oldPath = previous?.localMediaPath, oldPath != source.path, oldPath.hasPrefix(directory.path + "/") {
+            try? FileManager.default.removeItem(at: URL(fileURLWithPath: oldPath))
+        }
+        onCompleted?(post)
+    }
+
     func retry(_ record: DownloadRecord) {
         guard !record.isHanimeProtectedOfflineFailure, preparing[record.key] == nil,
               !verifying.contains(record.key), !deleting.contains(record.key) else { return }

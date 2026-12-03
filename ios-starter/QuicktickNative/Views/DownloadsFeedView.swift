@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// Local-only search for saved media. Every word must match somewhere in the
 /// title, provider, creator, tags or ID; underscores and case are normalized.
@@ -633,6 +634,54 @@ private struct DownloadContent: View {
     }
 }
 
+/// Uses Safari for Hanime's own Download button and imports only the
+/// standalone file the person explicitly picks from Files.
+struct HanimeWebsiteDownloadSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let manager: DownloadManager
+    let post: Post
+    @State private var choosingFile = false
+    @State private var importing = false
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    if let url = HanimeGeneratedAPI.watchURL(for: post) {
+                        Link("Open Hanime in Safari", destination: url)
+                    }
+                    Button("Import from Files") { choosingFile = true }
+                        .disabled(importing)
+                        .accessibilityIdentifier("import-hanime-website-video")
+                    if importing { ProgressView("Checking local video…") }
+                } header: {
+                    Text("Official download")
+                } footer: {
+                    Text("Tap Download on the episode’s Hanime page. Once Safari saves the video, return here and select it from Files. This only works if Hanime provides a standalone video file.")
+                }
+                if let error { Text(error).font(.footnote).foregroundStyle(.orange) }
+            }
+            .navigationTitle("Download on Hanime")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() }.disabled(importing) } }
+            .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.movie]) { result in
+                switch result {
+                case .success(let url):
+                    importing = true; error = nil
+                    Task {
+                        defer { importing = false }
+                        do { try await manager.importHanimeWebsiteVideo(url, for: post); dismiss() }
+                        catch { self.error = error.localizedDescription }
+                    }
+                case .failure(let failure): error = failure.localizedDescription
+                }
+            }
+        }
+        .interactiveDismissDisabled(importing)
+    }
+}
+
 /// Only an active transfer observes byte-level progress, preventing a
 /// running background HLS download from invalidating the entire offline feed.
 private struct DownloadTransferRow: View {
@@ -641,6 +690,14 @@ private struct DownloadTransferRow: View {
     let selecting: Bool
     let selected: Bool
     let onSelect: () -> Void
+    @State private var showHanimeWebsiteDownload = false
+
+    private func websitePost(_ record: DownloadRecord) -> Post {
+        var post = Post(key: record.key, id: record.postID, provider: record.provider,
+                        tags: record.tags, pageUrl: record.pageURL ?? "", type: "video")
+        post.caption = record.title
+        return post
+    }
 
     private func transferLabel(_ record: DownloadRecord) -> String {
         let video = record.mediaType == "video" || record.mediaType == "hls" || record.kind == .hlsPackage
@@ -687,12 +744,11 @@ private struct DownloadTransferRow: View {
                     Button("Resume") { manager.resume(record) }
                     Button("Cancel") { manager.cancel(record) }
                 }
-                if record.isHanimeProtectedOfflineFailure {
-                    if let source = record.hanimeSourceURL {
-                        Link("Open Hanime", destination: source)
-                            .accessibilityIdentifier("open-protected-download-source")
-                    }
-                } else if record.state == .failed || record.state == .cancelled {
+                if (record.state == .failed || record.state == .cancelled), record.hanimeSourceURL != nil {
+                    Button("Download on Hanime") { showHanimeWebsiteDownload = true }
+                        .accessibilityIdentifier("open-protected-download-source")
+                }
+                if !record.isHanimeProtectedOfflineFailure, record.state == .failed || record.state == .cancelled {
                     Button("Retry") { manager.retry(record) }
                 }
                 Spacer()
@@ -701,6 +757,9 @@ private struct DownloadTransferRow: View {
                 }
             }
             .buttonStyle(.bordered)
+        }
+        .sheet(isPresented: $showHanimeWebsiteDownload) {
+            HanimeWebsiteDownloadSheet(manager: manager, post: websitePost(record))
         }
         .padding(14)
         .background(AppTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 18))
