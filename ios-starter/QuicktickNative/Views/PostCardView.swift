@@ -77,6 +77,10 @@ struct PostCardView: View {
     }
 
     var body: some View {
+        cardPlayback
+    }
+
+    private var cardActions: some View {
         cardContent
             .contextMenu {
                 ForEach(creditedArtists.prefix(3), id: \.self) { artist in
@@ -97,6 +101,10 @@ struct PostCardView: View {
                 creditedArtists = ArtistAttribution.credited(in: post, taxonomy: taxonomy)
             }
             .sensoryFeedback(.selection, trigger: store.favorites[post.stableID] != nil)
+    }
+
+    private var cardPresentations: some View {
+        cardActions
             .sheet(isPresented: $comments) { CommentsView(post: post) }
             .sheet(isPresented: $tags) { PostTagsView(post: post) }
             .fullScreenCover(isPresented: $hanimeBrowser) {
@@ -130,6 +138,10 @@ struct PostCardView: View {
                     }
                 }
             }
+    }
+
+    private var cardPlaybackLifecycle: some View {
+        cardPresentations
             .task(id: playbackTaskID) { await reconcilePlayback() }
             .onDisappear {
                 // Home visibility owns the active ID. A delayed disappearance
@@ -140,9 +152,7 @@ struct PostCardView: View {
             // An inactive card has no player and must not receive synthetic
             // Just() emissions whenever its parent recomputes during scroll.
             .onReceive((player?.publisher(for: \.timeControlStatus).eraseToAnyPublisher()) ?? Empty<AVPlayer.TimeControlStatus, Never>(completeImmediately: false).eraseToAnyPublisher()) { playing = $0 == .playing }
-            .onReceive((player?.currentItem?.publisher(for: \.presentationSize).eraseToAnyPublisher()) ?? Empty<CGSize, Never>().eraseToAnyPublisher()) { size in
-                noteHomeMediaSize(size)
-            }
+            .onReceive(presentationSizes) { size in noteHomeMediaSize(size) }
             .onReceive((player?.currentItem?.publisher(for: \.status).eraseToAnyPublisher()) ?? Empty<AVPlayerItem.Status, Never>(completeImmediately: false).eraseToAnyPublisher()) { status in
                 if status == .failed {
                     playing = false
@@ -161,6 +171,17 @@ struct PostCardView: View {
                     }
                 }
             }
+    }
+
+    private var presentationSizes: AnyPublisher<CGSize, Never> {
+        guard let item = player?.currentItem else {
+            return Empty<CGSize, Never>(completeImmediately: false).eraseToAnyPublisher()
+        }
+        return item.publisher(for: \AVPlayerItem.presentationSize).eraseToAnyPublisher()
+    }
+
+    private var cardPlayback: some View {
+        cardPlaybackLifecycle
             .onChange(of: comments) { _, shown in
                 if shown {
                     resumeAfterComments = store.pausedPlaybackID != post.stableID &&
