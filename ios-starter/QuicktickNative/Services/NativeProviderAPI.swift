@@ -205,6 +205,7 @@ enum NativeProviderAPI {
         switch provider {
         case .rule34: URL(string: "https://rule34.xxx")!
         case .redgifs: URL(string: "https://www.redgifs.com")!
+        case .spankbang: URL(string: "https://spankbang.com")!
         case .eporner: URL(string: "https://www.eporner.com")!
         case .erome: URL(string: "https://www.erome.com")!
         case .pornhub: URL(string: "https://www.pornhub.com")!
@@ -248,6 +249,10 @@ enum NativeProviderAPI {
             let (data, response) = try await session.data(for: request)
             try Task.checkCancellation()
             guard let http = response as? HTTPURLResponse else { throw APIError.invalidResponse }
+            if provider == .spankbang,
+               (http.url?.host?.lowercased()).map({ $0 == "spankbang.com" || $0 == "www.spankbang.com" }) != true {
+                throw APIError.server("SpankBang redirected away from its public website.")
+            }
             if provider == .hanime, isBrowserChallenge(http) {
                 throw APIError.server("Hanime requires browser verification. Native API access is unavailable on this connection. Browse the website or configure an authorized API in Settings.")
             }
@@ -1707,7 +1712,8 @@ extension NativeProviderAPI {
         // example an imported/restored post with a legacy or unknown site).
         // Only use this fallback for actual file/playlist paths, never an
         // HTML post page masquerading as a downloadable video.
-        let direct = mediaURL(post.mediaUrl, provider: post.providerKey)
+        // This provider uses its stricter source/CDN validation below.
+        let direct = post.providerKey == .spankbang ? nil : mediaURL(post.mediaUrl, provider: post.providerKey)
         let directTypes: Set<String> = ["mp4", "m4v", "mov", "webm", "m3u8", "gif", "jpg", "jpeg", "png", "webp", "heic", "avif", "mp3", "m4a", "aac", "wav", "aiff", "caf", "flac", "ogg", "opus"]
         if post.providerKey == .hanime, let direct,
            HanimeGeneratedAPI.permittedStreamURL(direct) {
@@ -1743,6 +1749,8 @@ extension NativeProviderAPI {
             // Posts retain a validated absolute archive attachment URL when
             // available. A missing/removed file is not silently replaced by HTML.
             throw APIError.server("This archive attachment is unavailable. Open the original post to check whether its file is still hosted.")
+        case .spankbang:
+            return try await SpankBangPublicCatalog.resolve(session: session, post: post)
         case .erome:
             return try await EromePublicCatalog.resolve(session: session, post: post)
         case .redgifs:
@@ -2183,6 +2191,201 @@ enum EromePublicCatalog {
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "\\/", with: "/")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Reads only the ordinary public catalog/watch markup. No verification
+/// bypass, mirrored origin, or private player endpoint is used.
+enum SpankBangPublicCatalog {
+    private static let origin = URL(string: "https://spankbang.com/")!
+    private static let headers = ["Accept": "text/html,application/xhtml+xml;q=0.9"]
+    private static let siteHosts: Set<String> = ["spankbang.com", "www.spankbang.com"]
+
+    static func catalogURL(query: ParsedQuery, page: Int) throws -> URL {
+        guard (1...100).contains(page) else { throw APIError.invalidResponse }
+        let words = query.included.joined(separator: " ").split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        var components = URLComponents(url: origin, resolvingAgainstBaseURL: false)!
+        if words.isEmpty {
+            components.path = page == 1 ? "/" : "/videos/\(page)/"
+        } else {
+            // A query is one path segment, never another route or host.
+            let unreserved = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_~"))
+            let keyword = String(words.prefix(256)).split(separator: " ").compactMap {
+                String($0).addingPercentEncoding(withAllowedCharacters: unreserved)
+            }.joined(separator: "+")
+            components.percentEncodedPath = "/s/\(keyword)/" + (page > 1 ? "\(page)/" : "")
+        }
+        guard let address = components.url else { throw APIError.invalidResponse }
+        return address
+    }
+
+    static func posts(session: URLSession, query: ParsedQuery, page: Int,
+                      immersive: Bool) async throws -> PostPage {
+        let address = try catalogURL(query: query, page: page)
+        let html = try await markup(session: session, url: address)
+        let items = parseCatalog(html)
+        let noMatches = html.range(of: #"(?i)\b(no videos found|no results found|no matching videos)\b"#,
+                                   options: .regularExpression) != nil
+        guard !items.isEmpty || noMatches else {
+            throw APIError.server("SpankBang did not return a readable public video catalog. Open the source in your browser to check access.")
+        }
+        let next = page < 100 && !items.isEmpty && hasNextPage(html, address: address)
+        return NativeProviderAPI.page(items, hasMore: next, query: query, immersive: immersive)
+    }
+
+    static func parseCatalog(_ html: String) -> [Post] {
+        let anchors = NativeProviderAPI.matches(html, #"(?is)<a\b[^>]*>.*?</a\s*>"#, group: 0)
+        var ordered: [String] = []
+        var posts: [String: Post] = [:]
+        for object in linkedData(html) {
+            let kind = NativeProviderAPI.text(object["@type"]).lowercased()
+            guard kind == "videoobject",
+                  let watch = [object["url"], (object["mainEntityOfPage"] as? [String: Any])?["@id"] ??
+                    object["mainEntityOfPage"], object["@id"]]
+                    .compactMap({ watchURL(NativeProviderAPI.text($0)) }).first else { continue }
+            let title = NativeProviderAPI.text(object["name"])
+            let images = ([NativeProviderAPI.text(object["thumbnailUrl"])] + NativeProviderAPI.strings(object["thumbnailUrl"]))
+                .compactMap { mediaURL($0, video: false)?.absoluteString }
+            var post = makePost(watch, title: title, image: images.first ?? "")
+            post.tags = NativeProviderAPI.strings(object["keywords"])
+            post.category = NativeProviderAPI.strings(object["genre"]).first
+            if posts[post.id] == nil { ordered.append(post.id) }
+            posts[post.id] = post
+        }
+        for anchor in anchors.prefix(2_000) {
+            guard let tag = anchor.firstIndex(of: ">"), let href = attribute(String(anchor[...tag]), "href"),
+                  let watch = watchURL(href) else { continue }
+            let opening = String(anchor[...tag])
+            let imageTag = NativeProviderAPI.matches(anchor, #"(?is)<img\b[^>]*>"#, group: 0).first ?? ""
+            let image = ["data-src", "data-original", "src"].compactMap {
+                attribute(imageTag, $0).flatMap { mediaURL($0, video: false)?.absoluteString }
+            }.first ?? ""
+            let text = String(anchor[anchor.index(after: tag)...])
+                .replacingOccurrences(of: #"<[^>]*>"#, with: " ", options: .regularExpression)
+            let title = [attribute(opening, "title"), attribute(imageTag, "alt"), decode(text)]
+                .compactMap { $0 }.first { !$0.isEmpty } ?? ""
+            if var existing = posts[watch.id] {
+                if existing.caption?.isEmpty != false, !title.isEmpty { existing.caption = title }
+                if existing.thumbUrl.isEmpty, !image.isEmpty { existing.thumbUrl = image; existing.previewUrl = image }
+                posts[watch.id] = existing
+            } else if !title.isEmpty || !image.isEmpty {
+                ordered.append(watch.id)
+                posts[watch.id] = makePost(watch, title: title, image: image)
+            }
+        }
+        return ordered.prefix(100).compactMap { posts[$0] }
+    }
+
+    static func resolve(session: URLSession, post: Post) async throws -> ResolvedMedia {
+        if let direct = mediaURL(post.mediaUrl, video: true) { return resolved(direct) }
+        guard let watch = watchURL(post.pageUrl), watch.id == post.id else { throw APIError.invalidResponse }
+        let html = try await markup(session: session, url: watch.url)
+        guard let result = declaredVideo(html) else {
+            throw APIError.server("SpankBang did not provide a public native video stream. Open the original post to watch it on the site.")
+        }
+        return result
+    }
+
+    static func declaredVideo(_ html: String) -> ResolvedMedia? {
+        let objects = linkedData(html).filter { NativeProviderAPI.text($0["@type"]).lowercased() == "videoobject" }
+        let declared = objects.flatMap { object in
+            [NativeProviderAPI.text(object["contentUrl"])] + NativeProviderAPI.strings(object["contentUrl"])
+        }
+        let player = NativeProviderAPI.matches(html, #"(?is)<video\b[^>]*>.*?</video\s*>"#, group: 0)
+            .flatMap { NativeProviderAPI.matches($0, #"(?is)<(?:source|video)\b[^>]*>"#, group: 0) }
+            .compactMap { attribute($0, "src") }
+        let addresses = (declared + player).compactMap { mediaURL($0, video: true) }
+        return (addresses.first { $0.pathExtension.lowercased() == "mp4" } ?? addresses.first).map(resolved)
+    }
+
+    private static func markup(session: URLSession, url: URL) async throws -> String {
+        do {
+            let data = try await NativeProviderAPI.data(session: session, url: url, provider: .spankbang,
+                                                        headers: headers, maxBytes: 4 * 1024 * 1024)
+            return String(decoding: data, as: UTF8.self)
+        } catch APIError.providerStatus(.spankbang, let status) where [401, 403, 451].contains(status) {
+            throw APIError.server("SpankBang blocked native access (HTTP \(status)). Check access on the original site; QuickTick does not bypass verification or regional restrictions.")
+        }
+    }
+
+    private static func makePost(_ watch: (id: String, url: URL), title: String, image: String) -> Post {
+        var post = Post(key: "spankbang:" + watch.id, id: watch.id, provider: Provider.spankbang.rawValue,
+                        previewUrl: image, thumbUrl: image, pageUrl: watch.url.absoluteString, type: "video")
+        post.caption = decode(title)
+        return post
+    }
+
+    private static func watchURL(_ raw: String) -> (id: String, url: URL)? {
+        guard let url = NativeProviderAPI.mediaURL(decode(raw), provider: .spankbang),
+              let host = url.host?.lowercased(), siteHosts.contains(host),
+              url.user == nil, url.password == nil, url.port == nil,
+              var clean = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        let parts = url.path.split(separator: "/")
+        guard parts.count >= 2, parts[1] == "video", (1...20).contains(parts[0].count),
+              parts[0].utf8.allSatisfy({ (48...57).contains($0) || (97...122).contains($0) }) else { return nil }
+        clean.query = nil; clean.fragment = nil
+        guard let canonical = clean.url else { return nil }
+        return (String(parts[0]), canonical)
+    }
+
+    private static func mediaURL(_ raw: String, video: Bool) -> URL? {
+        guard let url = NativeProviderAPI.mediaURL(decode(raw), provider: .spankbang),
+              let host = url.host?.lowercased(), url.user == nil, url.password == nil, url.port == nil,
+              [ "spankbang.com", "sb-cd.com" ].contains(where: { host == $0 || host.hasSuffix("." + $0) }) else { return nil }
+        let extensions = video ? ["mp4", "m4v", "m3u8"] : ["jpg", "jpeg", "png", "webp", "avif"]
+        return extensions.contains(url.pathExtension.lowercased()) ? url : nil
+    }
+
+    private static func resolved(_ url: URL) -> ResolvedMedia {
+        ResolvedMedia(mediaUrl: url.absoluteString, type: url.pathExtension.lowercased() == "m3u8" ? "hls" : "video")
+    }
+
+    private static func linkedData(_ html: String) -> [[String: Any]] {
+        let scripts = NativeProviderAPI.matches(html,
+            #"(?is)<script\b[^>]*\btype\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script\s*>"#)
+        var nodes: [[String: Any]] = []
+        func visit(_ entry: Any, depth: Int) {
+            guard depth < 8, nodes.count < 150 else { return }
+            if let row = entry as? [String: Any] {
+                nodes.append(row)
+                for key in ["@graph", "mainEntity", "itemListElement", "item", "video"] {
+                    if let child = row[key] { visit(child, depth: depth + 1) }
+                }
+            } else if let rows = entry as? [Any] {
+                for child in rows.prefix(150) { visit(child, depth: depth + 1) }
+            }
+        }
+        for script in scripts.prefix(16) {
+            if let object = try? JSONSerialization.jsonObject(with: Data(script.utf8)) { visit(object, depth: 0) }
+        }
+        return nodes
+    }
+
+    private static func hasNextPage(_ html: String, address: URL) -> Bool {
+        NativeProviderAPI.matches(html, #"(?is)<(?:a|link)\b[^>]*>"#, group: 0).contains { tag in
+            guard let link = attribute(tag, "href"), let url = URL(string: link, relativeTo: address)?.absoluteURL,
+                  url.scheme == "https", let host = url.host?.lowercased(), siteHosts.contains(host),
+                  url != address else { return false }
+            return attribute(tag, "rel")?.lowercased().split(separator: " ").contains("next") == true ||
+                attribute(tag, "aria-label")?.lowercased() == "next page"
+        }
+    }
+
+    private static func attribute(_ tag: String, _ key: String) -> String? {
+        let escaped = NSRegularExpression.escapedPattern(for: key)
+        let pattern = #"(?is)\s"# + escaped + #"\s*=\s*(?:"([^"]*)"|'([^']*)')"#
+        return (NativeProviderAPI.matches(tag, pattern).first ??
+            NativeProviderAPI.matches(tag, pattern, group: 2).first).map(decode)
+    }
+
+    private static func decode(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

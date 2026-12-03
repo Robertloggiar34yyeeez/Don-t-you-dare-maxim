@@ -354,13 +354,6 @@ final class IntelligentRecommendationTests: XCTestCase {
     }
     func testContentBasedMediaClassificationAcrossProviders() {
         for provider in Provider.allCases {
-            // Erome and Coomer use the IRL embedding/profile even when public
-            // catalog tags contain ambiguous words such as "2d" or "anime".
-            if provider == .coomer || provider == .erome {
-                XCTAssertEqual(VisualDomain.classify(post("a", ["2d"], provider: provider.rawValue)), .realLife)
-                XCTAssertEqual(VisualDomain.classify(post("b", ["3dcg", "anime"], provider: provider.rawValue)), .realLife)
-                continue
-            }
             if provider == .hanime {
                 XCTAssertEqual(VisualDomain.classify(post("a", ["photo"], provider: provider.rawValue)), .anime)
                 XCTAssertEqual(VisualDomain.classify(post("b", ["3dcg"], provider: provider.rawValue)), .anime)

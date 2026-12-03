@@ -474,7 +474,7 @@ private struct DownloadContent: View {
                         .padding(.horizontal, AppTheme.contentMargin)
                         .padding(.vertical, 9)
                         .frame(maxWidth: .infinity)
-                        .background(.ultraThinMaterial)
+                        .background(AppTheme.dockChromeStyle)
                         .overlay(alignment: .top) { Rectangle().fill(AppTheme.border).frame(height: 1) }
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
@@ -673,6 +673,9 @@ private struct DownloadTransferRow: View {
                 }
             }
             HStack {
+                if record.state == .queued {
+                    Button("Cancel") { manager.cancel(record) }
+                }
                 if record.state == .downloading {
                     Button("Pause") { manager.pause(record) }
                     Button("Cancel") { manager.cancel(record) }

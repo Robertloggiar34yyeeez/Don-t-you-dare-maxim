@@ -12,7 +12,7 @@ enum VisualAppearanceEncoder {
         if domain == .realLife { return true }
         // Optional semantic embeddings remain scoped by visual domain.
         if provider.lowercased() == "rule34", domain == .anime || domain == .threeD { return true }
-        return domain == .uncertain && ["pornhub", "eporner", "redgifs", "erome", "coomer"].contains(provider.lowercased())
+        return domain == .uncertain && Provider.identify(provider)?.defaultsToRealLife == true
     }
     private final class Cancellation: @unchecked Sendable {
         let request: VNRequest

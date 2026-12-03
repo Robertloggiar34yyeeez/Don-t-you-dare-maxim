@@ -9,6 +9,7 @@ struct ProviderLogoView: View {
         case .redgifs: "play.rectangle.fill"
         case .pornhub: "play.fill"
         case .eporner: "film"
+        case .spankbang: "play.rectangle"
         case .erome: "photo.on.rectangle"
         case .hanime: "tv"
         case .hhaven: "play.tv"
@@ -23,6 +24,7 @@ struct ProviderLogoView: View {
         case .redgifs: .red
         case .pornhub: .orange
         case .eporner: .blue
+        case .spankbang: .pink
         case .erome: .teal
         case .hanime: .pink
         case .hhaven: .indigo

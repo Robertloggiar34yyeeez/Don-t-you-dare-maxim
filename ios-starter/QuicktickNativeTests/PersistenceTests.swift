@@ -116,10 +116,67 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(ArchiveCreator.suggestions(in: creators, query: "abc42").first?.value, "creator:fanbox:AbC42")
     }
 
+    func testHanimeDownloadSeparatesVideoFilesFromPlaylistsAndPosters() throws {
+        let post = Post(key: "hanime:fixture", id: "fixture", provider: "Hanime", type: "video")
+        let mp4 = try DownloadSourcePolicy.validate(media: ResolvedMedia(
+            mediaUrl: "https://hanime.tv/hls/episode.mp4?token=fixture", type: "hls"), for: post)
+        XCTAssertFalse(mp4.isHLS)
+        let playlist = try DownloadSourcePolicy.validate(media: ResolvedMedia(
+            mediaUrl: "https://hanime.tv/hls/signed-episode?token=fixture", type: "hls"), for: post)
+        XCTAssertTrue(playlist.isHLS)
+        XCTAssertThrowsError(try DownloadSourcePolicy.validate(media: ResolvedMedia(
+            mediaUrl: "https://hanime.tv/hls/poster.webp", type: "hls"), for: post))
+    }
+
+    func testHanimeCancellationAllowsImmediateRetryDuringResolution() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let started = expectation(description: "Initial preparation")
+        let cancelled = expectation(description: "Initial resolver cancelled")
+        let retryStarted = expectation(description: "Replacement preparation")
+        let manager = await MainActor.run {
+            DownloadManager(resolver: MediaResolver(api: QuicktickAPIClient()), directory: directory) {
+                post, refresh, _ in
+                XCTAssertTrue(refresh)
+                if post.caption == "Original request" {
+                    started.fulfill()
+                    do { try await Task.sleep(for: .seconds(15)) }
+                    catch {
+                        cancelled.fulfill()
+                        throw error
+                    }
+                } else {
+                    retryStarted.fulfill()
+                    try await Task.sleep(for: .seconds(15))
+                }
+                // No network access: any accidental continuation fails locally.
+                throw URLError(.badURL)
+            }
+        }
+        await MainActor.run {
+            var post = Post(key: "hanime:fixture", id: "fixture", provider: "Hanime", type: "video")
+            post.caption = "Original request"
+            manager.download(post)
+        }
+        await fulfillment(of: [started], timeout: 2)
+        try await MainActor.run {
+            manager.cancel(try XCTUnwrap(manager.records.first))
+            XCTAssertEqual(manager.records.first?.state, .cancelled)
+            manager.retry(try XCTUnwrap(manager.records.first))
+            XCTAssertEqual(manager.records.first?.state, .queued)
+        }
+        await fulfillment(of: [cancelled, retryStarted], timeout: 2)
+        try await MainActor.run {
+            XCTAssertEqual(manager.records.first?.state, .queued, "Old cancellation must not affect the retry.")
+            manager.cancel(try XCTUnwrap(manager.records.first))
+        }
+    }
+
     func testDownloadRetryStopsAfterOneAttemptAndNeverRetriesDenial() {
         XCTAssertTrue(HanimeTransferRetryPolicy.canRetry(reason: "Network connection lost", attempts: 0))
         XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "Network connection lost", attempts: 1))
         XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "HTTP 403", attempts: 0))
+        XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "HTTP 451", attempts: 0))
         XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "Offline HLS verification failed", attempts: 0))
     }
 

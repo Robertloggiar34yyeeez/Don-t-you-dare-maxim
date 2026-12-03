@@ -270,6 +270,12 @@ enum AppTheme {
         default: Color(red: 0.045, green: 0.04, blue: 0.075)
         }
     }
+    // New UI uses one solid chrome surface for the dock and its action bars.
+    // Original UI keeps its material where it previously used it.
+    static var dockChromeStyle: AnyShapeStyle {
+        modernUI ? AnyShapeStyle(navigationSurface) : AnyShapeStyle(Material.ultraThinMaterial)
+    }
+
     static var border: Color {
         if isDeSlopified { return Color.white.opacity(0.11) }
         return palette == .oledBlack ? Color.white.opacity(0.13) : (isCosmic ? palette.primary.opacity(0.30) : Color.white.opacity(0.12))

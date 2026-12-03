@@ -181,6 +181,7 @@ actor QuicktickAPIClient {
         case .coomer, .kemono:
             return try await cachedArchivePosts(provider: provider, query: query, page: page, immersive: immersive)
         case .eporner: return try await NativeProviderAPI.eporner(session: session, query: query, page: page, sort: sort, immersive: immersive)
+        case .spankbang: return try await SpankBangPublicCatalog.posts(session: session, query: query, page: page, immersive: immersive)
         case .erome:
             if let base = EromeGeneratedAPI.configuredURL {
                 return try await EromeGeneratedAPI.posts(session: session, base: base,

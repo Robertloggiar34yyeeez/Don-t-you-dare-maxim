@@ -3,34 +3,41 @@ import Foundation
 enum VisualDomain: String, Codable, Sendable {
     case anime, threeD, realLife, mixed, uncertain
     static func classify(_ post: Post) -> Self? {
-        if !post.isAudio {
-            // Both sources are IRL catalogs. Treat their often sparse/loose
-            // tags as description, not evidence to switch the visual model.
-            if post.providerKey == .coomer || post.providerKey == .erome { return .realLife }
-            // Hanime's animated catalog always uses the anime WD Tagger path.
-            if post.providerKey == .hanime { return .anime }
+        // Hanime is a dedicated animation catalog, even when loose keywords
+        // include photographic terms. Mixed catalogs don't get this shortcut.
+        if !post.isAudio, post.providerKey == .hanime { return .anime }
+        let category = post.category.map {
+            $0.hasPrefix("category:") ? String($0.dropFirst("category:".count)) : $0
         }
-        let tags = Set((post.tags + [post.category].compactMap { $0 }).map { $0.lowercased().replacingOccurrences(of: " ", with: "_") })
-        let normalized = Set(tags.map(RecommendationTagRules.canonical))
-        let flat = !normalized.isDisjoint(with: ["2d", "2d_art", "illustration", "drawing", "manga", "2d_animation", "medium:2d"])
-        let rendered = !normalized.isDisjoint(with: ["3d", "3d_art", "3dcg", "3d_animation", "render", "3d_render", "cgi", "medium:3d"])
-        let photographic = !normalized.isDisjoint(with: ["photo", "photograph", "photography", "live_action", "real_person", "medium:live_action"])
+        let tokens = post.tags + [category].compactMap { $0 }
+        let normalized = Set(tokens.map(RecommendationTagRules.canonical))
+        let title = " " + (post.caption ?? "").lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ") + " "
+        func titleHas(_ phrases: [String]) -> Bool {
+            phrases.contains { title.contains(" " + $0 + " ") }
+        }
+        let flat = !normalized.isDisjoint(with: ["2d", "2d_art", "illustration", "drawing",
+            "manga", "2d_animation", "medium:2d", "cartoon", "animated_cartoon",
+            "traditional_animation", "hand_drawn_animation"]) || titleHas(["2d animation", "hand drawn animation"])
+        let rendered = !normalized.isDisjoint(with: ["3d", "3d_art", "3dcg", "3d_animation",
+            "render", "3d_render", "cgi", "medium:3d"]) || titleHas(["3d animation", "cgi animation"])
+        let photographic = !normalized.isDisjoint(with: ["photo", "photograph", "photography",
+            "live_action", "real_person", "medium:live_action"]) || titleHas(["live action"])
         if normalized.contains("mixed_media") || [flat, rendered, photographic].filter({ $0 }).count > 1 { return .mixed }
         if rendered { return .threeD }
         if photographic { return .realLife }
-        // A provider's usual medium is a fallback, never stronger evidence
-        // than a post explicitly tagged as anime/illustration. A real-life
-        // catalog can occasionally host 2D clips and animated uploads.
-        if flat || !normalized.isDisjoint(with: ["anime", "hentai", "watercolor", "sketch", "pixel_art"]) {
-            return .anime
-        }
-        // Public IRL video APIs rarely send a reliable `photo` tag at all;
-        // treating them as "uncertain" suppressed every learned scene/camera
-        // match. Explicit 2D/3D tags above always take precedence.
-        if post.providerKey.map({ [Provider.pornhub, .eporner, .redgifs].contains($0) }) == true { return .realLife }
-        // Hentai Haven's older saved posts can lack the synthetic `hentai`
-        // tag. The provider is animated content even when its title supplies
-        // no descriptive tags. Explicit photo/3D/mixed evidence above wins.
+        if flat { return .anime }
+        let costume = !normalized.isDisjoint(with: ["cosplay", "costume", "roleplay"]) ||
+            titleHas(["cosplay", "costume", "roleplay"])
+        let softAnime = !normalized.isDisjoint(with: ["anime", "hentai", "animation", "watercolor", "sketch", "pixel_art"])
+        let animationCategory = category.map {
+            ["anime", "hentai", "animation", "animated", "cartoon"].contains(RecommendationTagRules.canonical($0))
+        } == true
+        // A loose anime keyword can describe an IRL costume, not the medium.
+        // On user-upload sources prefer stronger tags or a provider category.
+        let looseCatalog = post.providerKey == .coomer || post.providerKey == .erome
+        if !costume, animationCategory || (!looseCatalog && softAnime) { return .anime }
+        if post.providerKey?.defaultsToRealLife == true { return .realLife }
         if !post.isAudio && (post.providerKey == .hhaven || post.providerKey == .nhentai) { return .anime }
         return .uncertain
     }

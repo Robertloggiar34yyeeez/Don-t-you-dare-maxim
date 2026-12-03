@@ -282,7 +282,7 @@ final class VisualTasteTests: XCTestCase {
     }
     func testMobileCLIPOnlyTargetsExplicitPhotosOrUnknownRealLifeVideoProviders() {
         XCTAssertTrue(VisualAppearanceEncoder.prefersMobileCLIP(domain: .realLife, provider: "rule34"))
-        for provider in ["pornhub", "ePorner", "redgifs"] {
+        for provider in ["pornhub", "ePorner", "redgifs", "SpankBang"] {
             XCTAssertTrue(VisualAppearanceEncoder.prefersMobileCLIP(domain: .uncertain, provider: provider))
             XCTAssertFalse(VisualAppearanceEncoder.prefersMobileCLIP(domain: .anime, provider: provider))
             XCTAssertFalse(VisualAppearanceEncoder.prefersMobileCLIP(domain: .threeD, provider: provider))
@@ -299,7 +299,7 @@ final class VisualTasteTests: XCTestCase {
         let hanime = Post(key: "hanime:fantasy", id: "fantasy", provider: "Hanime",
                           tags: ["photo"], thumbUrl: "https://cdn.hanime.tv/poster.jpg", type: "video")
         let erome = Post(key: "erome:ABC123", id: "ABC123", provider: "Erome",
-                         tags: ["2d", "anime"], thumbUrl: "https://s7.erome.com/album/poster.jpg", type: "video")
+                         tags: ["anime", "cosplay"], thumbUrl: "https://s7.erome.com/album/poster.jpg", type: "video")
         XCTAssertEqual(VisualDomain.classify(hanime), .anime)
         XCTAssertTrue(AnimeVisualRecommendationPolicy.usesWDTagger(hanime, domain: .anime))
         XCTAssertTrue(AnimeVisualRecommendationPolicy.fetchesIdlePreview(hanime,
@@ -318,6 +318,44 @@ final class VisualTasteTests: XCTestCase {
         XCTAssertEqual(EromeGeneratedAPI.mediaHeaders(for: URL(string: erome.thumbUrl)!),
                        ["Referer": "https://www.erome.com/"])
     }
+    func testMixedCatalogsSeparateAnimationFromIRLVisualTaste() {
+        for provider in [Provider.erome, .coomer, .spankbang, .pornhub, .eporner, .redgifs] {
+            var illustrated = Post(key: "flat", id: "flat", provider: provider.rawValue, type: "video")
+            illustrated.category = "2D animation"
+            let real = Post(key: "photo", id: "photo", provider: provider.rawValue,
+                            tags: ["anime", "cosplay"], type: "video")
+            var rendered = illustrated
+            rendered.category = "CGI"
+            var ambiguous = illustrated
+            ambiguous.tags = ["live action"]
+            XCTAssertEqual(VisualDomain.classify(illustrated), .anime)
+            XCTAssertEqual(VisualDomain.classify(real), .realLife)
+            XCTAssertEqual(VisualDomain.classify(rendered), .threeD)
+            XCTAssertEqual(VisualDomain.classify(ambiguous), .mixed)
+            XCTAssertTrue(AnimeVisualRecommendationPolicy.usesWDTagger(illustrated, domain: .anime))
+            XCTAssertFalse(IRLVideoFrameSamplingPlan.eligible(illustrated, domain: .anime))
+            XCTAssertTrue(IRLVideoFrameSamplingPlan.eligible(real, domain: .realLife))
+            XCTAssertEqual(TasteConcepts.profileKey(real), provider.rawValue + "|realLife")
+            XCTAssertEqual(TasteConcepts.profileKey(illustrated), provider.rawValue + "|anime")
+        }
+    }
+
+    func testReclassifyingSavedLikeTransfersItsEvidenceWithoutDoubleCounting() async {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let service = VisualAnalysisService(directory: directory)
+        var post = Post(key: "erome:fixture", id: "fixture", provider: "erome", type: "video")
+        await service.record(.like, post: post, queueAnalysis: false)
+        post.tags = ["2d"]
+        await service.reconcileFavorites([post])
+        await service.reconcileFavorites([post])
+        let state = await service.snapshot()
+        XCTAssertEqual(state.likedProfileKeys?[post.stableID], "erome|anime")
+        XCTAssertEqual(state.features[post.stableID]?.domain, .anime)
+        XCTAssertEqual(state.profiles["erome|realLife"]?.attributes["motion:moving"]?.positive ?? 0, 0)
+        XCTAssertEqual(state.profiles["erome|anime"]?.attributes["motion:moving"]?.positive, 1)
+    }
+
     func testMobileCLIPMigrationNeverComparesOrBlendsVisionVectors() throws {
         let vision = VisualFeatures(domain: .realLife, attributes: ["setting:portrait": 1], embedding: [1, 0, 0], version: "vision-featureprint-r2-v2")
         let mobile = VisualFeatures(domain: .realLife, attributes: ["setting:portrait": 1], embedding: [0, 1, 0], version: MobileCLIPRealLifeEncoder.version)

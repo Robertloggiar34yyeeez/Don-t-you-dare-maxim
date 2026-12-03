@@ -50,7 +50,7 @@ enum AnimeVisualRecommendationPolicy {
         // existing serial, Wi-Fi-only idle worker so visual ranking can learn
         // from more than just previously opened posts.
         return favorite || disliked ||
-            (post.providerKey == .rule34 || post.providerKey == .redgifs) ||
+            (post.providerKey == .rule34 || post.providerKey == .redgifs || post.providerKey == .spankbang) ||
             ((post.providerKey == .hhaven || post.providerKey == .hanime ||
               post.providerKey == .nhentai) && usesWDTagger(post, domain: domain))
     }
@@ -160,6 +160,8 @@ actor VisualAnalysisService {
         let cached = state.features[post.stableID]
         let features = (event == .unlike ? state.likedEvidence?[post.stableID] : nil)
             ?? (cached?.domain == metadata.domain ? cached! : metadata)
+        let eventProfileKey = event == .unlike
+            ? state.likedProfileKeys?[post.stableID] ?? profileKey(post) : profileKey(post)
         switch event {
         case .like:
             guard state.liked.insert(post.stableID).inserted else {
@@ -185,7 +187,7 @@ actor VisualAnalysisService {
             return
         }
         state.features[post.stableID] = features
-        state.profiles[profileKey(post), default: VisualProfile()].record(event, features: features)
+        state.profiles[eventProfileKey, default: VisualProfile()].record(event, features: features)
         if queueAnalysis, event != .unlike { _ = enqueue(post, priority: event == .less ? 5 : (event == .like ? 4 : 1)) }
         trimFeatures(); persist()
     }
@@ -229,6 +231,21 @@ actor VisualAnalysisService {
             var features = cached?.domain == metadata.domain ? cached! : metadata
             let key = profileKey(post)
             if state.likedProfileKeys == nil { state.likedProfileKeys = [:] }
+            // Move a saved like to its corrected medium without leaving a
+            // duplicate contribution in the old provider/medium profile.
+            let previous = state.likedEvidence?[post.stableID] ?? cached
+            let previousKey = state.likedProfileKeys?[post.stableID] ?? previous.map {
+                (post.providerKey?.rawValue ?? post.provider.lowercased()) + "|" + $0.domain.rawValue
+            }
+            if state.liked.contains(post.stableID), let previousKey, previousKey != key, let previous {
+                state.profiles[previousKey, default: VisualProfile()].record(.unlike, features: previous)
+                state.profiles[key, default: VisualProfile()].record(.like, features: features)
+                if state.likedEvidence == nil { state.likedEvidence = [:] }
+                state.likedEvidence?[post.stableID] = likeEvidence(features)
+                state.likedProfileKeys?[post.stableID] = key
+                state.features[post.stableID] = features
+                changed = true
+            }
             // Taxonomy or reviewed-character updates should enrich the
             // existing cached pixels without launching a new Vision scan.
             // Reverse prior like evidence first to prevent double counting.
@@ -327,18 +344,17 @@ actor VisualAnalysisService {
     }
     private func revision(_ post: Post) -> String {
         let sources = [post.mediaUrl, post.previewUrl, post.thumbUrl].map { FeedExclusions.canonicalMediaURL($0) ?? $0 }
-        let content = (sources + [post.tags.sorted().joined(separator: " "), post.category ?? "", post.type, post.creator ?? ""]).joined(separator: "|")
+        let content = (sources + [post.tags.sorted().joined(separator: " "), post.category ?? "", post.type, post.creator ?? "", post.caption ?? ""]).joined(separator: "|")
         let eligible = VisualDomain.classify(post).map {
             VisualAppearanceEncoder.prefersMobileCLIP(domain: $0, provider: post.provider)
         } == true
         let encoderVersion = eligible && MobileCLIP2RealLifeEncoder.isInstalled()
             ? MobileCLIP2RealLifeEncoder.version
             : eligible && MobileCLIPRealLifeEncoder.isInstalled() ? MobileCLIPRealLifeEncoder.version : "vision"
-        // Only invalidate these two providers' old visual snapshots when the
-        // source-to-encoder policy changes; don't rescan every saved source.
+        // Reroute cached analysis for mixed catalogs without rescanning unrelated sources.
         let routingRevision = post.providerKey == .hanime ? "|hanime-wd-v2"
-            : (post.providerKey == .erome ? "|erome-irl-v2"
-                : (post.providerKey == .rule34 || post.providerKey == .redgifs ? "|context-v4" : ""))
+            : (post.providerKey?.defaultsToRealLife == true ? "|mixed-catalog-medium-v1"
+                : (post.providerKey == .rule34 ? "|context-v4" : ""))
         return TasteConcepts.version + "|kemono-wd-v1|hhaven-wd-v1|irl-frames-v1|appearance-wd-v3-fp16|" + encoderVersion + routingRevision
             + "|" + (taxonomy?.version ?? "no-taxonomy") + "|" + SHA256.hash(data: Data(content.utf8)).map { String(format: "%02x", $0) }.joined()
     }

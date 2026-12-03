@@ -77,6 +77,28 @@ private final class NativeProviderProtocol: URLProtocol, @unchecked Sendable {
             payload = #"{"pages":2,"gifs":[{"id":"nicheclip","type":"g","title":"Cosplay clip title","tags":["cosplay"],"urls":{"hd":"https://media.redgifs.com/nicheclip.mp4","poster":"https://media.redgifs.com/nicheclip.jpg"}}]}"#
         }
         else if host == "api.redgifs.com" { payload = #"{"pages":3,"gifs":[{"id":"clip","type":"g","width":1920,"height":1080,"tags":["engineering"],"urls":{"hd":"https://media.redgifs.com/clip.mp4","poster":"https://media.redgifs.com/clip.jpg"}}]}"# }
+        else if host == "spankbang.com" {
+            if path.hasPrefix("/s/restricted/") {
+                client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 403,
+                    httpVersion: nil, headerFields: [:])!, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocolDidFinishLoading(self); return
+            }
+            if path == "/abc/video/forest-portrait" {
+                payload = #"<video><source src='https://media.sb-cd.com/fixture.mp4?token=sample' type='video/mp4'></video>"#
+            } else if path.hasPrefix("/s/forest+portrait/") {
+                payload = """
+                <script type="application/ld+json">
+                {"@type":"VideoObject","url":"https://spankbang.com/abc/video/forest-portrait","name":"Forest portrait","thumbnailUrl":["https://images.sb-cd.com/forest.jpg"],"keywords":"forest, live action"}
+                </script>
+                <a href="/abc/video/forest-portrait"><img src="https://images.sb-cd.com/forest.jpg" alt="Forest portrait"></a>
+                <a href="/def/video/blocked-studio">Forest portrait by blocked studio</a>
+                <a href="https://spankbang.com.example.invalid/ghi/video/untrusted" title="Untrusted">Untrusted</a>
+                <a rel="next" href="/s/forest+portrait/2/">Next</a>
+                """
+            } else {
+                payload = #"<a href='/abc/video/forest-portrait'><img src='https://images.sb-cd.com/forest.jpg' alt='Forest portrait'></a>"#
+            }
+        }
         else if host == "www.erome.com", ["/explore", "/explore/new", "/search"].contains(path) {
             let search = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
                 .first(where: { $0.name == "q" })?.value
@@ -1376,6 +1398,40 @@ final class NativeProviderAPITests: XCTestCase {
             _ = try await api.resolveMedia(page)
             XCTFail("A web page must not be saved as a video when its provider is unknown")
         } catch { XCTAssertTrue(error.localizedDescription.contains("recognized source")) }
+    }
+
+    func testSpankBangKeywordSearchRoutesPubliclyAndScopesMedia() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        let page = try await api.posts(provider: .spankbang,
+            query: ParsedQuery(included: ["forest portrait"], excluded: ["blocked studio"]), page: 1)
+        XCTAssertTrue(page.hasMore)
+        XCTAssertEqual(page.items.map(\.id), ["abc"])
+        let post = try XCTUnwrap(page.items.first)
+        XCTAssertEqual(post.providerKey, .spankbang)
+        XCTAssertEqual(post.tags, ["forest", "live action"])
+        XCTAssertEqual(post.thumbUrl, "https://images.sb-cd.com/forest.jpg")
+        let media = try await api.resolveMedia(post)
+        XCTAssertEqual(media.type, "video")
+        XCTAssertEqual(media.mediaUrl, "https://media.sb-cd.com/fixture.mp4?token=sample")
+        let requests = NativeProviderProtocol.log.snapshot()
+        XCTAssertEqual(requests.first?.url?.absoluteString, "https://spankbang.com/s/forest+portrait/")
+        XCTAssertTrue(requests.allSatisfy { $0.url?.host == "spankbang.com" &&
+            $0.value(forHTTPHeaderField: "Cookie") == nil && $0.value(forHTTPHeaderField: "Authorization") == nil })
+        XCTAssertNil(SpankBangPublicCatalog.declaredVideo(
+            #"<video><source src="https://sb-cd.com.example.invalid/foreign.mp4"></video>"#))
+        XCTAssertEqual(try SpankBangPublicCatalog.catalogURL(query: ParsedQuery(
+            included: ["forest/portrait"], excluded: []), page: 2).absoluteString,
+            "https://spankbang.com/s/forest%2Fportrait/2/")
+        XCTAssertEqual(Provider.identifyPage(post.pageUrl), .spankbang)
+    }
+
+    func testSpankBangAccessDenialDoesNotRetryThroughAnotherHost() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        do {
+            _ = try await api.posts(provider: .spankbang, query: QueryParser.parse("restricted"), page: 1)
+            XCTFail("An access denial should be surfaced, not bypassed")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("403")) }
+        XCTAssertEqual(NativeProviderProtocol.log.snapshot().map { $0.url?.host }, ["spankbang.com"])
     }
 
     func testKeywordSearchRoutesToEveryNonRule34Provider() async throws {

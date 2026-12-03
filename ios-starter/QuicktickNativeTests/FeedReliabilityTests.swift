@@ -672,6 +672,23 @@ final class FeedReliabilityTests: XCTestCase {
         XCTAssertEqual(store.feedSort, "recent")
     }
 
+    @MainActor func testReturningHomeRestoresPlaybackFromItsOwnSavedFeed() {
+        let store = makeIsolatedAppStore()
+        let home = Post(key: "rule34:home-video", id: "home-video", provider: "rule34",
+                        mediaUrl: "https://example.invalid/home.mp4", type: "video")
+        store.posts = [home]
+        store.inlinePlaybackID = home.stableID
+
+        _ = store.beginFeedTabSelection(1)
+        XCTAssertTrue(store.posts.isEmpty)
+        XCTAssertNil(store.inlinePlaybackID)
+
+        _ = store.beginFeedTabSelection(0)
+        XCTAssertEqual(store.posts.map(\.stableID), [home.stableID])
+        XCTAssertEqual(store.inlinePlaybackID, home.stableID,
+                       "Returning to Home must not look for its video in the outgoing Immersive feed")
+    }
+
     @MainActor func testTabSwitchRestoresIndependentQueriesAndFeeds() async {
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [FeedModeProtocol.self]
         let session = URLSession(configuration: config); defer { session.invalidateAndCancel() }
