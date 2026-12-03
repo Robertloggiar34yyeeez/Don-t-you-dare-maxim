@@ -58,10 +58,45 @@ private final class NativeProviderProtocol: URLProtocol, @unchecked Sendable {
                 client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: [:])!, cacheStoragePolicy: .notAllowed)
                 client?.urlProtocolDidFinishLoading(self); return
             }
-            payload = #"{"posts":[{"id":"p100","service":"fanbox","user":"42","title":"Cosplay fantasy portrait","artist":"Fixture Artist","published":"2026-09-01T10:00:00Z","file":{"name":"portrait.jpg","path":"/ab/cd.jpg"},"attachments":[{"name":"clip.mp4","path":"/ab/ef.mp4"},{"name":"sound.mp3","path":"/ab/sound.mp3"},{"name":"archive.zip","path":"/ab/ignored.zip"}]}]}"#
+            let query = parts.first(where: { $0.name == "q" })?.value
+            if query == "filename studio" {
+                payload = #"{"posts":[]}"#
+            } else if query == "Late Cover Walk" || query == nil && path == "/api/v1/posts" &&
+                        parts.contains(where: { $0.name == "o" && $0.value == "0" }) &&
+                        Self.log.snapshot().contains(where: { logged in
+                            logged.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?
+                                .queryItems?.contains(where: { $0.name == "q" && $0.value == "filename studio" }) == true
+                        }) {
+                let covers = (0..<16).map { ["name": "cover-\($0).jpg", "path": "/ab/cover-\($0).jpg"] }
+                let attachments = covers + [["name": "filename studio.preview", "path": "/ab/late-clip.mp4"],
+                                            ["name": "unrelated.gif", "path": "/ab/late-loop.gif"]]
+                let fixture: [String: Any] = ["posts": [["id": "p200", "service": "fanbox",
+                    "user": "42", "title": "Late Cover Walk", "attachments": attachments]]]
+                payload = String(decoding: try! JSONSerialization.data(withJSONObject: fixture), as: UTF8.self)
+            } else {
+                payload = #"{"posts":[{"id":"p100","service":"fanbox","user":"42","title":"Cosplay fantasy portrait","artist":"Fixture Artist","published":"2026-09-01T10:00:00Z","file":{"name":"portrait.jpg","path":"/ab/cd.jpg"},"attachments":[{"name":"clip.mp4","path":"/ab/ef.mp4"},{"name":"sound.mp3","path":"/ab/sound.mp3"},{"name":"archive.zip","path":"/ab/ignored.zip"}]}]}"#
+            }
         }
         else if ["coomer.st", "kemono.cr"].contains(host), path.hasSuffix("/comments") {
             payload = #"[{"id":"1","author":"Visitor","content":"Amazing post","created_at":"2026-09-01"}]"#
+        }
+        else if host == "api.redgifs.com", path == "/v2/niches/search" {
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let page = query.first(where: { $0.name == "page" })?.value
+            let term = query.first(where: { $0.name == "query" })?.value
+            switch term {
+            case "gaming", "private-directory":
+                let status = term == "gaming" ? 404 : 403
+                client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status,
+                    httpVersion: nil, headerFields: [:])!, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocolDidFinishLoading(self); return
+            case "Game & Craft":
+                payload = page == "2"
+                    ? #"{"pages":2,"niches":[{"id":"workshop","name":"Workshop","gifs":21}]}"#
+                    : #"{"pages":2,"niches":[{"id":"gaming","name":"Gaming","gifs":54}]}"#
+            default:
+                payload = #"{"pages":0,"niches":[]}"#
+            }
         }
         else if host == "api.redgifs.com", path == "/v2/niches" {
             let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
@@ -77,6 +112,40 @@ private final class NativeProviderProtocol: URLProtocol, @unchecked Sendable {
             payload = #"{"pages":2,"gifs":[{"id":"nicheclip","type":"g","title":"Cosplay clip title","tags":["cosplay"],"urls":{"hd":"https://media.redgifs.com/nicheclip.mp4","poster":"https://media.redgifs.com/nicheclip.jpg"}}]}"#
         }
         else if host == "api.redgifs.com" { payload = #"{"pages":3,"gifs":[{"id":"clip","type":"g","width":1920,"height":1080,"tags":["engineering"],"urls":{"hd":"https://media.redgifs.com/clip.mp4","poster":"https://media.redgifs.com/clip.jpg"}}]}"# }
+        else if host == "spankbang.com" {
+            if path.hasPrefix("/s/restricted/") {
+                client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 403,
+                    httpVersion: nil, headerFields: [:])!, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocolDidFinishLoading(self); return
+            }
+            if path == "/abc/video/forest-portrait" {
+                payload = #"<video><source src='https://media.sb-cd.com/fixture.mp4?token=sample' type='video/mp4'></video>"#
+            } else if path.hasPrefix("/s/responsive+catalog/") {
+                if path == "/s/responsive+catalog/2/" {
+                    payload = #"<a href='/b2/video/next-card' title='Next card'></a><a rel='next' href='/s/unrelated/3/'>Next</a>"#
+                } else {
+                    payload = """
+                    <script type="application/ld+json">
+                    {"@graph":[{"@type":["Thing","https://schema.org/VideoObject"],"url":{"@id":"/a1/video/first-card"},"name":"First card","thumbnail":{"contentUrl":"https://images.sb-cd.com/first.webp"}},{"@type":"VideoObject","url":"/a1/video/first-card","keywords":["portrait"]}]}
+                    </script>
+                    <a href='/c3/video/responsive-card'><img data-srcset='https://images.sb-cd.com/responsive.webp 480w, https://images.sb-cd.com/large.webp 960w' alt='Responsive card'></a>
+                    <a href='/s/responsive%20catalog/2/'>2</a>
+                    """
+                }
+            } else if path.hasPrefix("/s/forest+portrait/") {
+                payload = """
+                <script type="application/ld+json">
+                {"@type":"VideoObject","url":"https://spankbang.com/abc/video/forest-portrait","name":"Forest portrait","thumbnailUrl":["https://images.sb-cd.com/forest.jpg"],"keywords":"forest, live action"}
+                </script>
+                <a href="/abc/video/forest-portrait"><img src="https://images.sb-cd.com/forest.jpg" alt="Forest portrait"></a>
+                <a href="/def/video/blocked-studio">Forest portrait by blocked studio</a>
+                <a href="https://spankbang.com.example.invalid/ghi/video/untrusted" title="Untrusted">Untrusted</a>
+                <a rel="next" href="/s/forest+portrait/2/">Next</a>
+                """
+            } else {
+                payload = #"<a href='/abc/video/forest-portrait'><img src='https://images.sb-cd.com/forest.jpg' alt='Forest portrait'></a>"#
+            }
+        }
         else if host == "www.erome.com", ["/explore", "/explore/new", "/search"].contains(path) {
             let search = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
                 .first(where: { $0.name == "q" })?.value
@@ -475,6 +544,43 @@ final class NativeProviderAPITests: XCTestCase {
         XCTAssertFalse(requests.contains { $0.url?.path.hasPrefix("/v2/niches/") == true })
     }
 
+    func testRedgifsNicheSearchQueriesProviderAndKeepsServerAliases() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        NativeProviderProtocol.log.reset()
+        let term = DirectorySearch.nicheQuery("  Game &   Craft ")
+        XCTAssertEqual(term, "Game & Craft")
+        let matches = try await api.searchRedgifsNiches(term)
+        XCTAssertEqual(matches.map(\.id), ["gaming", "workshop"])
+        let loaded = [RedgifsNiche(id: "gaming", name: "Gaming",
+                                   imageURL: "https://media.redgifs.com/fixture.jpg", postCount: 54)]
+        let rendered = DirectorySearch.nicheResults(matches, loaded: loaded, matching: term)
+        XCTAssertEqual(rendered.map(\.id), ["gaming", "workshop"])
+        XCTAssertEqual(rendered.first?.imageURL, loaded.first?.imageURL)
+        let empty = try await api.searchRedgifsNiches("no match")
+        XCTAssertTrue(empty.isEmpty)
+        let requests = NativeProviderProtocol.log.snapshot().compactMap(\.url)
+        XCTAssertEqual(requests.filter { $0.path == "/v2/niches/search" }.count, 3)
+        XCTAssertFalse(requests.contains { $0.path == "/v2/niches" || $0.path.hasSuffix("/gifs") })
+        XCTAssertTrue(requests.contains { url in
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            return items.contains(URLQueryItem(name: "query", value: term))
+                && items.contains(URLQueryItem(name: "page", value: "2"))
+        })
+    }
+
+    func testRedgifsNicheSearchFallsBackOnlyWhenRouteIsUnavailable() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        let fallback = try await api.searchRedgifsNiches("gaming")
+        XCTAssertEqual(fallback.map(\.id), ["gaming"])
+        NativeProviderProtocol.log.reset()
+        do {
+            _ = try await api.searchRedgifsNiches("private-directory")
+            XCTFail("An access denial must not be hidden by a catalog scan")
+        } catch APIError.providerStatus(.redgifs, 403) {
+            XCTAssertFalse(NativeProviderProtocol.log.snapshot().contains { $0.url?.path == "/v2/niches" })
+        }
+    }
+
     func testRedgifsShowAllNichesPaginatesAndUsesRealPopularPosters() async throws {
         let (api, session) = client(); defer { session.invalidateAndCancel() }
         let first = try await api.redgifsNichesPage(page: 1, limit: 24)
@@ -767,6 +873,131 @@ final class NativeProviderAPITests: XCTestCase {
         XCTAssertNil(NativeProviderAPI.archiveCreatorRoute("creator:fanbox:../evil"))
     }
 
+    func testArchiveSearchStartsWithPopularArtistsAndKeepsAvatarsInPredictions() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        for provider in [Provider.coomer, .kemono] {
+            NativeProviderProtocol.log.reset()
+            let imageHost = provider == .kemono ? "img.kemono.cr" : "img.coomer.st"
+            let popular = try await api.suggestions(provider: provider, query: " ")
+            XCTAssertEqual(popular.map(\.value), ["creator:fanbox:42", "creator:patreon:51"])
+            XCTAssertEqual(popular.map(\.count), [42, 8])
+            let artist = try XCTUnwrap(popular.first)
+            XCTAssertEqual(artist.avatarURL?.absoluteString, "https://\(imageHost)/icons/fanbox/42")
+
+            let predictions = try await api.suggestions(provider: provider, query: "fix art")
+            XCTAssertEqual(predictions.first?.avatarURL, artist.avatarURL)
+            let feed = try await api.posts(provider: provider,
+                query: ParsedQuery(included: [artist.value], excluded: []), page: 1)
+            XCTAssertFalse(feed.items.isEmpty)
+            XCTAssertEqual(NativeProviderProtocol.log.snapshot().map { $0.url?.path },
+                           ["/api/v1/creators", "/api/v1/fanbox/user/42/posts"])
+        }
+        let invalid = ArchiveCreator(name: "Invalid", service: "../", id: "42", favorites: 0)
+        XCTAssertNil(invalid.avatarURL(for: .kemono))
+    }
+
+    func testTypedArchiveArtistSearchUsesExactCreatorNotTitleSearch() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        for provider in [Provider.kemono, .coomer] {
+            NativeProviderProtocol.log.reset()
+            let host = provider == .kemono ? "kemono.cr" : "coomer.st"
+            let direct = try await api.posts(provider: provider,
+                query: QueryParser.parse("\"Fixture Artist\""), page: 1)
+            XCTAssertEqual(direct.items.count, 3)
+            let filtered = try await api.posts(provider: provider,
+                query: QueryParser.parse("artist:fixture_artist -cosplay"), page: 2)
+            XCTAssertTrue(filtered.items.isEmpty, "Keep explicit exclusions after resolving the artist")
+            let requests = NativeProviderProtocol.log.snapshot()
+            XCTAssertEqual(requests.map { $0.url?.path },
+                ["/api/v1/creators", "/api/v1/fanbox/user/42/posts", "/api/v1/fanbox/user/42/posts"])
+            XCTAssertTrue(requests.allSatisfy {
+                $0.url?.host == host && $0.value(forHTTPHeaderField: "Cookie") == nil &&
+                    $0.value(forHTTPHeaderField: "Authorization") == nil
+            })
+            let suggestions = try await api.suggestions(provider: provider, query: "artist:fixture")
+            XCTAssertEqual(suggestions.first?.value, "creator:fanbox:42")
+        }
+    }
+
+    func testArchiveArtistPredictionsCompleteWordsAndPreserveExclusions() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        for provider in [Provider.kemono, .coomer] {
+            NativeProviderProtocol.log.reset()
+            let incomplete = try await api.suggestions(provider: provider, query: "artist: f")
+            XCTAssertTrue(incomplete.isEmpty)
+            XCTAssertTrue(NativeProviderProtocol.log.snapshot().isEmpty,
+                          "Do not fetch a directory for a prefix with fewer than two searchable characters")
+            let matches = try await api.suggestions(provider: provider,
+                query: #"artist:fix art -"unwanted studio""#)
+            let chosen = try XCTUnwrap(matches.first)
+            XCTAssertEqual(chosen.value, "creator:fanbox:42")
+            let qualified = try await api.suggestions(provider: provider, query: "artist:fanbox:42")
+            XCTAssertEqual(qualified.first?.value, chosen.value)
+            let feed = try await api.posts(provider: provider,
+                query: ParsedQuery(included: [chosen.value], excluded: ["cosplay"]), page: 1)
+            XCTAssertEqual(feed.items.count, 0)
+            XCTAssertEqual(NativeProviderProtocol.log.snapshot().map { $0.url?.path },
+                           ["/api/v1/creators", "/api/v1/fanbox/user/42/posts"])
+        }
+    }
+
+    func testAmbiguousArchiveArtistNeedsExactSelection() {
+        let artists = [
+            ArchiveCreator(name: "Same Name", service: "fanbox", id: "AbC42", favorites: 1),
+            ArchiveCreator(name: "Same Name", service: "patreon", id: "31", favorites: 100)
+        ]
+        XCTAssertNil(ArchiveCreator.exactReference(in: artists, query: "Same Name"))
+        XCTAssertEqual(ArchiveCreator.exactReference(in: artists, query: "same name · fanbox"), "creator:fanbox:AbC42")
+        XCTAssertEqual(ArchiveCreator.suggestions(in: artists, query: "artist:same").count, 2)
+        XCTAssertNil(NativeProviderAPI.archiveCreatorRoute("creator:fanbox:.."))
+        XCTAssertNil(NativeProviderAPI.archiveCreatorRoute("creator::fanbox:42"))
+    }
+
+    func testArchiveVideoSearchFindsLateAttachmentsAndPredictsTitlesWithoutNewRequests() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        for provider in [Provider.coomer, .kemono] {
+            NativeProviderProtocol.log.reset()
+            let source = try await api.posts(provider: provider,
+                query: QueryParser.parse("Late Cover Walk"), page: 1, immersive: true)
+            XCTAssertEqual(source.items.map(\.type), ["video", "gif"])
+            XCTAssertEqual(source.items.first?.stableID, "\(provider.rawValue):fanbox:42:p200:16")
+            let before = NativeProviderProtocol.log.snapshot().count
+            let suggestions = await api.archiveVideoSuggestions(provider: provider, query: "late cov")
+            XCTAssertEqual(NativeProviderProtocol.log.snapshot().count, before)
+            let suggestion = try XCTUnwrap(suggestions.first)
+            XCTAssertEqual(suggestion.label, "Late Cover Walk")
+            let predicted = try await api.posts(provider: provider,
+                query: QueryParser.parse(suggestion.value), page: 1)
+            XCTAssertEqual(predicted.items.map(\.type), ["video"], "Pick a video title even on Home")
+            XCTAssertEqual(predicted.items.first?.stableID, source.items.first?.stableID)
+            XCTAssertTrue(predicted.items.first?.mediaUrl.hasSuffix("/ab/late-clip.mp4") == true)
+            let resolved = try await api.resolveMedia(try XCTUnwrap(predicted.items.first))
+            XCTAssertEqual(resolved.type, "video")
+            let query = NativeProviderProtocol.log.snapshot().last?.url
+                .flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems
+            XCTAssertEqual(query?.first(where: { $0.name == "q" })?.value, "Late Cover Walk")
+        }
+    }
+
+    func testArchiveVideoSearchUsesFilenameOnlyForBoundedEmptyTitleIndexFallback() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        for provider in [Provider.kemono, .coomer] {
+            NativeProviderProtocol.log.reset()
+            let result = try await api.posts(provider: provider,
+                query: QueryParser.parse("video:filename studio"), page: 1)
+            XCTAssertEqual(result.items.map(\.type), ["video"])
+            XCTAssertEqual(result.items.first?.caption, "Late Cover Walk")
+            XCTAssertEqual(result.hasMore, false)
+            let requests = NativeProviderProtocol.log.snapshot()
+            XCTAssertEqual(requests.map { $0.url?.path }, ["/api/v1/posts", "/api/v1/posts"])
+            let queries = requests.map { request in
+                request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?
+                    .queryItems?.first(where: { $0.name == "q" })?.value
+            }
+            XCTAssertEqual(queries, ["filename studio", nil])
+        }
+    }
+
     func testKemonoRecoverable404ReturnsBoundedLocallyFilteredPosts() async throws {
         let (api, session) = client(); defer { session.invalidateAndCancel() }
         NativeProviderProtocol.log.reset()
@@ -774,7 +1005,7 @@ final class NativeProviderAPITests: XCTestCase {
             query: QueryParser.parse("cosplay"), page: 3)
         XCTAssertEqual(page.items.count, 3)
         XCTAssertFalse(page.hasMore ?? true, "A recovered page must not loop its broken cursor")
-        let requested = NativeProviderProtocol.log.snapshot().compactMap(\.url)
+        let requested = NativeProviderProtocol.log.snapshot().compactMap(\.url).filter { $0.path == "/api/v1/posts" }
         XCTAssertEqual(requested.count, 2)
         let fallback = try XCTUnwrap(URLComponents(url: requested[1], resolvingAgainstBaseURL: false))
         XCTAssertNil(fallback.queryItems?.first(where: { $0.name == "q" }))
@@ -793,7 +1024,7 @@ final class NativeProviderAPITests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains("Kemono"))
             XCTAssertTrue(error.localizedDescription.contains("site access"))
         }
-        XCTAssertEqual(NativeProviderProtocol.log.snapshot().filter { $0.url?.host == "kemono.cr" }.count, 1,
+        XCTAssertEqual(NativeProviderProtocol.log.snapshot().filter { $0.url?.path == "/api/v1/posts" }.count, 1,
             "Do not hammer an endpoint after an access-denied response")
     }
 
@@ -1376,6 +1607,56 @@ final class NativeProviderAPITests: XCTestCase {
             _ = try await api.resolveMedia(page)
             XCTFail("A web page must not be saved as a video when its provider is unknown")
         } catch { XCTAssertTrue(error.localizedDescription.contains("recognized source")) }
+    }
+
+    func testSpankBangKeywordSearchRoutesPubliclyAndScopesMedia() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        let page = try await api.posts(provider: .spankbang,
+            query: ParsedQuery(included: ["forest portrait"], excluded: ["blocked studio"]), page: 1)
+        XCTAssertEqual(page.hasMore, true)
+        XCTAssertEqual(page.items.map(\.id), ["abc"])
+        let post = try XCTUnwrap(page.items.first)
+        XCTAssertEqual(post.providerKey, .spankbang)
+        XCTAssertEqual(post.tags, ["forest", "live action"])
+        XCTAssertEqual(post.thumbUrl, "https://images.sb-cd.com/forest.jpg")
+        let media = try await api.resolveMedia(post)
+        XCTAssertEqual(media.type, "video")
+        XCTAssertEqual(media.mediaUrl, "https://media.sb-cd.com/fixture.mp4?token=sample")
+        let requests = NativeProviderProtocol.log.snapshot()
+        XCTAssertEqual(requests.first?.url?.absoluteString, "https://spankbang.com/s/forest+portrait/")
+        XCTAssertTrue(requests.allSatisfy { $0.url?.host == "spankbang.com" &&
+            $0.value(forHTTPHeaderField: "Cookie") == nil && $0.value(forHTTPHeaderField: "Authorization") == nil })
+        XCTAssertNil(SpankBangPublicCatalog.declaredVideo(
+            #"<video><source src="https://sb-cd.com.example.invalid/foreign.mp4"></video>"#))
+        XCTAssertEqual(try SpankBangPublicCatalog.catalogURL(query: ParsedQuery(
+            included: ["forest/portrait"], excluded: []), page: 2).absoluteString,
+            "https://spankbang.com/s/forest%2Fportrait/2/")
+        XCTAssertEqual(Provider.identifyPage(post.pageUrl), .spankbang)
+    }
+
+    func testSpankBangSearchReadsStructuredCardsAndNumberedPagination() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        let query = QueryParser.parse("responsive catalog")
+        let first = try await api.posts(provider: .spankbang, query: query, page: 1)
+        XCTAssertEqual(first.items.map(\.id), ["a1", "c3"])
+        XCTAssertEqual(first.items.map(\.thumbUrl), [
+            "https://images.sb-cd.com/first.webp", "https://images.sb-cd.com/responsive.webp"
+        ])
+        XCTAssertEqual(first.items.first?.caption, "First card")
+        XCTAssertEqual(first.items.first?.tags, ["portrait"])
+        XCTAssertEqual(first.hasMore, true)
+        let second = try await api.posts(provider: .spankbang, query: query, page: 2)
+        XCTAssertEqual(second.items.map(\.id), ["b2"])
+        XCTAssertEqual(second.hasMore, false)
+    }
+
+    func testSpankBangAccessDenialDoesNotRetryThroughAnotherHost() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        do {
+            _ = try await api.posts(provider: .spankbang, query: QueryParser.parse("restricted"), page: 1)
+            XCTFail("An access denial should be surfaced, not bypassed")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("403")) }
+        XCTAssertEqual(NativeProviderProtocol.log.snapshot().map { $0.url?.host }, ["spankbang.com"])
     }
 
     func testKeywordSearchRoutesToEveryNonRule34Provider() async throws {

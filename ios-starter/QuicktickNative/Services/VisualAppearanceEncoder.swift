@@ -4,15 +4,8 @@ import CoreGraphics
 
 /// Built-in on-device visual encoder. Called only by the serial, idle analyzer.
 enum VisualAppearanceEncoder {
-    // Untagged videos from these providers are often real-life media. Keep
-    // their domain `uncertain` (and therefore their taste profile separate)
-    // until the tags actually establish a medium, but let MobileCLIP learn
-    // visual similarity from their preview frames in the idle worker.
     static func prefersMobileCLIP(domain: VisualDomain, provider: String) -> Bool {
-        if domain == .realLife { return true }
-        // Optional semantic embeddings remain scoped by visual domain.
-        if provider.lowercased() == "rule34", domain == .anime || domain == .threeD { return true }
-        return domain == .uncertain && ["pornhub", "eporner", "redgifs", "erome", "coomer"].contains(provider.lowercased())
+        VisualTasteTagRouter.model(for: domain, provider: Provider.identify(provider)) == .irl
     }
     private final class Cancellation: @unchecked Sendable {
         let request: VNRequest

@@ -1,0 +1,14 @@
+{
+  "items": [
+    {
+      "provider": "spankbang",
+      "type": "video",
+      "key": "spankbang:fixture",
+      "tags": [
+        "example"
+      ],
+      "id": "fixture"
+    }
+  ],
+  "hasMore": true
+}

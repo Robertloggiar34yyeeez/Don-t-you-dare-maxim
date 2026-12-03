@@ -121,7 +121,10 @@ final class NavigationTests: XCTestCase {
         await MainActor.run { XCUIDevice.shared.orientation = .portrait }
     }
     @MainActor func testImmersiveIPadCanvasAndSideNavigation() throws {
-        let app = XCUIApplication(); app.launchArguments = ["--ui-testing"]; app.launch()
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "-quicktick-modern-ui-v1", "YES",
+                               "-quicktick-ipad-side-navigation-v1", "NO"]
+        app.launch()
         guard app.frame.width > 600 else { throw XCTSkip("iPad canvas regression runs on the iPad simulator") }
         app.buttons["tab-Immersive"].tap()
         for orientation in [UIDeviceOrientation.landscapeLeft, .portrait] {
@@ -164,6 +167,23 @@ final class NavigationTests: XCTestCase {
                        "The pinned iPad sidebar must overlay the feed, not shift posts off center")
         app.buttons["home-scroll-top"].tap()
         XCTAssertTrue(app.staticTexts["home-title"].isHittable)
+
+        let home = app.buttons["tab-Home"]
+        let immersive = app.buttons["tab-Immersive"]
+        let bottomDock = app.otherElements["bottom-navigation-bar"]
+        // Re-enter from the bottom dock and return immediately from the side
+        // dock. The currently visible dock must be the one that receives taps.
+        for _ in 0..<2 {
+            XCTAssertTrue(bottomDock.exists)
+            XCTAssertTrue(immersive.isHittable)
+            immersive.tap()
+            XCTAssertFalse(bottomDock.exists)
+            XCTAssertTrue(home.isHittable)
+            XCTAssertLessThan(home.frame.midX, app.frame.width * 0.1)
+            home.tap()
+            XCTAssertTrue(bottomDock.waitForExistence(timeout: 5))
+            XCTAssertTrue(immersive.isHittable)
+        }
     }
 
     @MainActor func testSwipeRightFromImmersiveEdgeReturnsToHome() {
@@ -477,7 +497,12 @@ final class NavigationTests: XCTestCase {
         XCTAssertTrue(app.buttons["inline-play-test:video"].waitForExistence(timeout: 10))
         let full = app.buttons["View full image"].firstMatch
         for _ in 0..<3 { if full.isHittable { break }; app.swipeUp() }
-        XCTAssertTrue(full.isHittable); full.tap()
+        XCTAssertTrue(full.isHittable)
+        let preview = app.otherElements["post-media-test:image"].frame
+        XCTAssertGreaterThan(preview.width, 0)
+        XCTAssertLessThanOrEqual(preview.height, preview.width * 1.5 + 1,
+                                 "A 5:1 comic should show a bounded preview in Home")
+        full.tap()
         let close = app.buttons["Close full image"]
         XCTAssertTrue(close.waitForExistence(timeout: 15))
         let screenshot = XCTAttachment(screenshot: app.screenshot()); screenshot.name = "Full comic with close control"; screenshot.lifetime = .keepAlways; add(screenshot)

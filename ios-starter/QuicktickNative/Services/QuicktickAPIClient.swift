@@ -13,19 +13,98 @@ struct ArchiveCreator: Codable, Sendable {
     let favorites: Int
     var reference: String { "creator:\(service):\(id)" }
 
-    static func suggestions(in entries: [ArchiveCreator], query: String) -> [TagSuggestion] {
+    static func explicitName(_ query: String) -> String? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("artist:") else { return nil }
+        return String(trimmed.dropFirst("artist:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func exactMatches(in entries: [ArchiveCreator], query: String) -> [ArchiveCreator] {
         let needle = DirectorySearch.normalized(query)
+        guard needle.count >= 2 else { return [] }
+        var seen = Set<String>()
+        return entries.filter { creator in
+            let name = DirectorySearch.normalized(creator.name)
+            let id = DirectorySearch.normalized(creator.id)
+            let service = creator.service.lowercased()
+            guard [name, id, name + service, service + id].contains(needle) else { return false }
+            return seen.insert(creator.reference).inserted
+        }
+    }
+
+    static func exactReference(in entries: [ArchiveCreator], query: String) -> String? {
+        let matches = exactMatches(in: entries, query: query)
+        return matches.count == 1 ? matches.first?.reference : nil
+    }
+
+    static func predictionTerms(_ query: String) -> [String] {
+        let included = QueryParser.parse(query).included.joined(separator: " ")
+        let name = explicitName(included) ?? included
+        return name.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map { DirectorySearch.normalized(String($0)) }
+            .filter { !$0.isEmpty }
+    }
+
+    func avatarURL(for provider: Provider) -> URL? {
+        // Construct the public profile icon URL from a validated creator
+        // identity. Never trust an arbitrary avatar URL from a directory row.
+        guard let route = NativeProviderAPI.archiveCreatorRoute(reference) else { return nil }
+        var components = URLComponents()
+        components.scheme = "https"
+        switch provider {
+        case .coomer: components.host = "img.coomer.st"
+        case .kemono: components.host = "img.kemono.cr"
+        default: return nil
+        }
+        components.path = "/icons/\(route.service)/\(route.id)"
+        return components.url
+    }
+
+    private func prediction(provider: Provider?) -> TagSuggestion {
+        TagSuggestion(value: reference, label: "\(name) · \(service)", count: favorites,
+                      avatarURL: provider.flatMap { avatarURL(for: $0) })
+    }
+
+    static func popular(in entries: [ArchiveCreator], provider: Provider) -> [TagSuggestion] {
+        let ranked = entries.sorted { left, right in
+            if left.favorites != right.favorites { return left.favorites > right.favorites }
+            return left.reference < right.reference
+        }
+        var seen = Set<String>()
+        var result: [TagSuggestion] = []
+        for artist in ranked where seen.insert(artist.reference).inserted {
+            result.append(artist.prediction(provider: provider))
+            if result.count == 8 { break }
+        }
+        return result
+    }
+
+    static func suggestions(in entries: [ArchiveCreator], query: String, provider: Provider? = nil) -> [TagSuggestion] {
+        let terms = predictionTerms(query)
+        let needle = terms.joined()
         guard needle.count >= 2 else { return [] }
         let ranked = entries.compactMap { creator -> (ArchiveCreator, Int)? in
             let name = DirectorySearch.normalized(creator.name)
             let identifier = DirectorySearch.normalized(creator.id)
-            let qualified = DirectorySearch.normalized(creator.name + creator.service)
+            let service = DirectorySearch.normalized(creator.service)
             let rank: Int
-            if name == needle || identifier == needle { rank = 0 }
+            if [name, identifier, name + service, service + identifier].contains(needle) { rank = 0 }
             else if name.hasPrefix(needle) { rank = 1 }
             else if identifier.hasPrefix(needle) { rank = 2 }
-            else if name.contains(needle) || qualified.contains(needle) { rank = 3 }
-            else if identifier.contains(needle) { rank = 4 }
+            else if name.contains(needle) || (name + service).contains(needle) { rank = 3 }
+            else if (service + identifier).hasPrefix(needle) { rank = 4 }
+            else if terms.count > 1 {
+                // Completes separate words (e.g. "fix art" → "Fixture Artist")
+                // without matching every creator that shares just one word.
+                var words = (creator.name + " " + creator.service + " " + creator.id)
+                    .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                    .map { DirectorySearch.normalized(String($0)) }
+                for term in terms {
+                    guard let index = words.firstIndex(where: { $0.hasPrefix(term) }) else { return nil }
+                    words.remove(at: index)
+                }
+                rank = 5
+            } else if identifier.contains(needle) { rank = 6 }
             else { return nil }
             return (creator, rank)
         }.sorted { a, b in
@@ -35,9 +114,10 @@ struct ArchiveCreator: Codable, Sendable {
         }
         var seen = Set<String>()
         return ranked.filter { seen.insert($0.0.reference).inserted }.prefix(15).map {
-            TagSuggestion(value: $0.0.reference, label: "\($0.0.name) · \($0.0.service)", count: $0.0.favorites)
+            $0.0.prediction(provider: provider)
         }
     }
+
 }
 
 enum APIError: LocalizedError {
@@ -181,6 +261,7 @@ actor QuicktickAPIClient {
         case .coomer, .kemono:
             return try await cachedArchivePosts(provider: provider, query: query, page: page, immersive: immersive)
         case .eporner: return try await NativeProviderAPI.eporner(session: session, query: query, page: page, sort: sort, immersive: immersive)
+        case .spankbang: return try await SpankBangPublicCatalog.posts(session: session, query: query, page: page, immersive: immersive)
         case .erome:
             if let base = EromeGeneratedAPI.configuredURL {
                 return try await EromeGeneratedAPI.posts(session: session, base: base,
@@ -223,17 +304,48 @@ actor QuicktickAPIClient {
             credentials: credentials, token: token)
     }
 
-    func redgifsNichesPage(page: Int, limit: Int = 24, includeArtwork: Bool = true) async throws -> RedgifsNichePage {
+    func redgifsNichesPage(page: Int, limit: Int = 24, includeArtwork: Bool = true,
+                          matching: String? = nil) async throws -> RedgifsNichePage {
         let token = try await redgifsAuth.value(session: session)
         do {
             return try await NativeProviderAPI.redgifsNichesPage(session: session, token: token,
-                                                                 page: page, limit: limit, includeArtwork: includeArtwork)
+                                                                 page: page, limit: limit, includeArtwork: includeArtwork,
+                                                                 matching: matching)
         } catch APIError.providerStatus(.redgifs, 401) {
             await redgifsAuth.invalidate(expecting: token)
             let refreshed = try await redgifsAuth.value(session: session)
             return try await NativeProviderAPI.redgifsNichesPage(session: session, token: refreshed,
-                                                                 page: page, limit: limit, includeArtwork: includeArtwork)
+                                                                 page: page, limit: limit, includeArtwork: includeArtwork,
+                                                                 matching: matching)
         }
+    }
+
+    // Query the server's niche index instead of scanning the entire catalog
+    // for every new search. Keep this separate from clip/keyword search.
+    func searchRedgifsNiches(_ search: String) async throws -> [RedgifsNiche] {
+        let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !DirectorySearch.normalized(term).isEmpty else { return [] }
+        var matches: [RedgifsNiche] = []
+        var seen = Set<String>()
+        for page in 1...1000 {
+            try Task.checkCancellation()
+            let result: RedgifsNichePage
+            do {
+                result = try await redgifsNichesPage(page: page, limit: 32, includeArtwork: false, matching: term)
+            } catch APIError.providerStatus(.redgifs, let status)
+                where page == 1 && [404, 405, 501].contains(status) {
+                // Older API deployments may not expose niche search. Never
+                // use catalog fallback to get around a denial or rate limit.
+                return DirectorySearch.niches(try await redgifsNicheDirectory(), matching: term)
+            }
+            let fresh = result.items.filter { seen.insert($0.id).inserted }
+            matches.append(contentsOf: fresh)
+            if !result.hasMore { return matches }
+            guard !fresh.isEmpty else {
+                throw APIError.server("RedGIFs repeated a page of niche results. Retry search.")
+            }
+        }
+        throw APIError.server("RedGIFs returned more niche search pages than supported.")
     }
 
     // Search the provider directory independently of the visible gallery.
@@ -443,8 +555,31 @@ actor QuicktickAPIClient {
         if let running = archivePageTasks[key] { return try await running.value }
         let session = self.session
         let task = Task {
-            try await NativeProviderAPI.archivePosts(session: session, provider: provider,
-                                                      query: query, page: page, immersive: immersive)
+            var resolved = query
+            if NativeProviderAPI.archiveVideoTerms(query) == nil,
+               !query.included.isEmpty && !query.included.contains(where: {
+                NativeProviderAPI.archiveCreatorRoute($0) != nil
+            }) {
+                let input = query.included.joined(separator: " ")
+                let explicit = ArchiveCreator.explicitName(input)
+                let name = explicit ?? input
+                if DirectorySearch.normalized(name).count >= 2 {
+                    // Plain keyword searches fall back to titles when the
+                    // creator index is unavailable or the name isn't unique.
+                    let directory: [ArchiveCreator]
+                    if explicit != nil { directory = try await self.creators(for: provider) }
+                    else { directory = (try? await self.creators(for: provider)) ?? [] }
+                    if let reference = ArchiveCreator.exactReference(in: directory, query: name) {
+                        resolved.included = [reference]
+                    } else if explicit != nil {
+                        throw APIError.server("Choose a matching artist from the suggestions to search that creator's posts.")
+                    }
+                } else if explicit != nil {
+                    throw APIError.server("Enter at least two characters of the artist's name.")
+                }
+            }
+            return try await NativeProviderAPI.archivePosts(session: session, provider: provider,
+                                                             query: resolved, page: page, immersive: immersive)
         }
         archivePageTasks[key] = task
         defer { archivePageTasks.removeValue(forKey: key) }
@@ -463,8 +598,41 @@ actor QuicktickAPIClient {
         }
     }
 
+    func archiveVideoSuggestions(provider: Provider, query: String, knownPosts: [Post] = []) -> [TagSuggestion] {
+        guard provider == .kemono || provider == .coomer else { return [] }
+        let query = QueryParser.parse(query)
+        guard !query.included.contains(where: { $0.lowercased().hasPrefix("artist:") ||
+                                                $0.lowercased().hasPrefix("creator:") }) else { return [] }
+        let words = NativeProviderAPI.archiveVideoTerms(query) ?? query.included
+        let needle = DirectorySearch.normalized(words.joined(separator: " "))
+        guard needle.count >= 2 else { return [] }
+        let threshold = Date.now.addingTimeInterval(-20 * 60)
+        let cached = archivePages.values.filter { $0.expiry > threshold }
+            .sorted { $0.expiry > $1.expiry }.prefix(40).flatMap { $0.page.items }
+        let titles = (Array(knownPosts.prefix(250)) + cached).compactMap { post -> String? in
+            guard post.providerKey == provider, post.type.lowercased() == "video",
+                  let caption = post.caption else { return nil }
+            let title = caption.replacingOccurrences(of: "\"", with: "")
+                .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let key = DirectorySearch.normalized(title)
+            return title.count <= 160 && key.contains(needle) ? title : nil
+        }
+        let matching = titles.sorted { left, right in
+            let a = DirectorySearch.normalized(left), b = DirectorySearch.normalized(right)
+            if a.hasPrefix(needle) != b.hasPrefix(needle) { return a.hasPrefix(needle) }
+            return a == b ? left < right : a < b
+        }
+        var seen = Set<String>()
+        return matching.filter { seen.insert(DirectorySearch.normalized($0)).inserted }.prefix(6).map { title in
+            let video = ParsedQuery(included: ["video:" + title], excluded: [])
+            return TagSuggestion(value: QueryParser.formatted(video), label: title, count: 0)
+        }
+    }
+
     private func creatorCacheURL(for provider: Provider) -> URL? {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+        // Injected sessions have their own provider namespace (including tests).
+        guard session === URLSession.shared else { return nil }
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("quicktick-\(provider.rawValue)-creators-v1.json")
     }
 
@@ -539,11 +707,15 @@ actor QuicktickAPIClient {
     }
 
     func suggestions(provider: Provider, query: String) async throws -> [TagSuggestion] {
-        guard !query.isEmpty else { return [] }
         if provider == .coomer || provider == .kemono {
+            let wantsPopular = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard wantsPopular || ArchiveCreator.predictionTerms(query).joined().count >= 2 else { return [] }
             let entries = try await creators(for: provider)
-            return ArchiveCreator.suggestions(in: entries, query: query)
+            try Task.checkCancellation()
+            return wantsPopular ? ArchiveCreator.popular(in: entries, provider: provider)
+                : ArchiveCreator.suggestions(in: entries, query: query, provider: provider)
         }
+        guard !query.isEmpty else { return [] }
         guard provider == .rule34 else { return [] }
         let bytes = try await NativeProviderAPI.data(session: session, url: NativeProviderAPI.url("https://api.rule34.xxx/autocomplete.php", [.init(name: "q", value: query.replacingOccurrences(of: " ", with: "_"))]), provider: provider)
         let rows = NativeProviderAPI.rows(try JSONSerialization.jsonObject(with: bytes))

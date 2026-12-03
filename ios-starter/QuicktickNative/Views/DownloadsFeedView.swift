@@ -474,7 +474,7 @@ private struct DownloadContent: View {
                         .padding(.horizontal, AppTheme.contentMargin)
                         .padding(.vertical, 9)
                         .frame(maxWidth: .infinity)
-                        .background(.ultraThinMaterial)
+                        .background(AppTheme.dockChromeStyle)
                         .overlay(alignment: .top) { Rectangle().fill(AppTheme.border).frame(height: 1) }
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
@@ -633,6 +633,57 @@ private struct DownloadContent: View {
     }
 }
 
+/// Shows Hanime's official download control without leaving QuickTick.
+struct HanimeWebsiteDownloadSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let manager: DownloadManager
+    let post: Post
+    @State private var downloading = false
+    @State private var importing = false
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Tap Download on the Hanime page below. QuickTick saves the file when Hanime offers a standalone video.")
+                    .font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
+                if downloading || importing {
+                    ProgressView(importing ? "Checking local video…" : "Downloading from Hanime…")
+                        .padding(.horizontal)
+                }
+                if let error {
+                    Text(error).font(.footnote).foregroundStyle(.orange).padding(.horizontal)
+                }
+                if let url = HanimeGeneratedAPI.watchURL(for: post) {
+                    HanimeDownloadWebView(url: url, onStart: {
+                        error = nil; downloading = true
+                    }, onError: { message in
+                        downloading = false; error = message
+                    }, onFile: importFile)
+                    .allowsHitTesting(!importing && !downloading)
+                }
+            }
+            .padding(.top, 8)
+            .navigationTitle("Download on Hanime")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() }.disabled(importing) } }
+        }
+        .interactiveDismissDisabled(importing)
+    }
+
+    private func importFile(_ file: URL) {
+        downloading = false; importing = true; error = nil
+        Task {
+            defer {
+                importing = false
+                try? FileManager.default.removeItem(at: file)
+            }
+            do { try await manager.importHanimeWebsiteVideo(file, for: post); dismiss() }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
 /// Only an active transfer observes byte-level progress, preventing a
 /// running background HLS download from invalidating the entire offline feed.
 private struct DownloadTransferRow: View {
@@ -641,6 +692,14 @@ private struct DownloadTransferRow: View {
     let selecting: Bool
     let selected: Bool
     let onSelect: () -> Void
+    @State private var showHanimeWebsiteDownload = false
+
+    private func websitePost(_ record: DownloadRecord) -> Post {
+        var post = Post(key: record.key, id: record.postID, provider: record.provider,
+                        tags: record.tags, pageUrl: record.pageURL ?? "", type: "video")
+        post.caption = record.title
+        return post
+    }
 
     private func transferLabel(_ record: DownloadRecord) -> String {
         let video = record.mediaType == "video" || record.mediaType == "hls" || record.kind == .hlsPackage
@@ -666,13 +725,19 @@ private struct DownloadTransferRow: View {
                     Text("\(record.provider) · \(transferLabel(record))")
                         .font(.caption).foregroundStyle(AppTheme.secondaryLabel)
                     Text(record.formattedSize).font(.caption.monospacedDigit())
-                    ProgressView(value: record.progress).tint(AppTheme.accent)
+                    if !record.isHanimeProtectedOfflineFailure {
+                        ProgressView(value: record.progress).tint(AppTheme.accent)
+                    }
                     if let error = record.errorMessage {
-                        Text(error).foregroundStyle(.orange).font(.caption)
+                        Text(record.isHanimeProtectedOfflineFailure ? OfflineHLSReadiness.hanimeProtectedMessage : error)
+                            .foregroundStyle(.orange).font(.caption)
                     }
                 }
             }
             HStack {
+                if record.state == .queued {
+                    Button("Cancel") { manager.cancel(record) }
+                }
                 if record.state == .downloading {
                     Button("Pause") { manager.pause(record) }
                     Button("Cancel") { manager.cancel(record) }
@@ -681,7 +746,11 @@ private struct DownloadTransferRow: View {
                     Button("Resume") { manager.resume(record) }
                     Button("Cancel") { manager.cancel(record) }
                 }
-                if record.state == .failed || record.state == .cancelled {
+                if (record.state == .failed || record.state == .cancelled), record.hanimeSourceURL != nil {
+                    Button("Download on Hanime") { showHanimeWebsiteDownload = true }
+                        .accessibilityIdentifier("open-protected-download-source")
+                }
+                if !record.isHanimeProtectedOfflineFailure, record.state == .failed || record.state == .cancelled {
                     Button("Retry") { manager.retry(record) }
                 }
                 Spacer()
@@ -690,6 +759,9 @@ private struct DownloadTransferRow: View {
                 }
             }
             .buttonStyle(.bordered)
+        }
+        .sheet(isPresented: $showHanimeWebsiteDownload) {
+            HanimeWebsiteDownloadSheet(manager: manager, post: websitePost(record))
         }
         .padding(14)
         .background(AppTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 18))

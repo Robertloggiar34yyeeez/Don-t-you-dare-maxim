@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import WebKit
+import SwiftUI
 
 // Shared by provider APIs and download preparation. A new screen or Retry tap
 // cannot bypass a host's advertised cooldown. Entries are bounded and transient.
@@ -205,6 +206,7 @@ enum NativeProviderAPI {
         switch provider {
         case .rule34: URL(string: "https://rule34.xxx")!
         case .redgifs: URL(string: "https://www.redgifs.com")!
+        case .spankbang: URL(string: "https://spankbang.com")!
         case .eporner: URL(string: "https://www.eporner.com")!
         case .erome: URL(string: "https://www.erome.com")!
         case .pornhub: URL(string: "https://www.pornhub.com")!
@@ -248,6 +250,10 @@ enum NativeProviderAPI {
             let (data, response) = try await session.data(for: request)
             try Task.checkCancellation()
             guard let http = response as? HTTPURLResponse else { throw APIError.invalidResponse }
+            if provider == .spankbang,
+               (http.url?.host?.lowercased()).map({ $0 == "spankbang.com" || $0 == "www.spankbang.com" }) != true {
+                throw APIError.server("SpankBang redirected away from its public website.")
+            }
             if provider == .hanime, isBrowserChallenge(http) {
                 throw APIError.server("Hanime requires browser verification. Native API access is unavailable on this connection. Browse the website or configure an authorized API in Settings.")
             }
@@ -605,13 +611,21 @@ enum NativeProviderAPI {
     }
 
     static func redgifsNichesPage(session: URLSession, token: String,
-                                 page: Int = 1, limit: Int = 24, includeArtwork: Bool = true) async throws -> RedgifsNichePage {
+                                 page: Int = 1, limit: Int = 24, includeArtwork: Bool = true,
+                                 matching: String? = nil) async throws -> RedgifsNichePage {
         guard (1...1000).contains(page), (1...32).contains(limit) else { throw APIError.invalidResponse }
+        var parameters = [URLQueryItem(name: "page", value: String(page)),
+                          .init(name: "count", value: String(limit))]
+        if let matching { parameters.append(.init(name: "query", value: matching)) }
+        let path = matching == nil ? "niches" : "niches/search"
         let response = try object(await data(session: session,
-            url: url("https://api.redgifs.com/v2/niches",
-                [.init(name: "page", value: String(page)), .init(name: "count", value: String(limit))]),
+            url: url("https://api.redgifs.com/v2/\(path)", parameters),
             provider: .redgifs, headers: redgifsHeaders(token: token)))
-        let entries = rows(response["niches"] ?? response["items"])
+        // A missing results array is a schema error, not a successful empty
+        // directory. Do not cache it as "no matching niches."
+        guard let entries = (response["niches"] ?? response["items"]) as? [[String: Any]] else {
+            throw APIError.invalidResponse
+        }
         var chosen: [RedgifsNiche] = [], seen = Set<String>()
         for item in entries {
             let slug = text(item["slug"] ?? item["id"]).lowercased()
@@ -1707,7 +1721,8 @@ extension NativeProviderAPI {
         // example an imported/restored post with a legacy or unknown site).
         // Only use this fallback for actual file/playlist paths, never an
         // HTML post page masquerading as a downloadable video.
-        let direct = mediaURL(post.mediaUrl, provider: post.providerKey)
+        // This provider uses its stricter source/CDN validation below.
+        let direct = post.providerKey == .spankbang ? nil : mediaURL(post.mediaUrl, provider: post.providerKey)
         let directTypes: Set<String> = ["mp4", "m4v", "mov", "webm", "m3u8", "gif", "jpg", "jpeg", "png", "webp", "heic", "avif", "mp3", "m4a", "aac", "wav", "aiff", "caf", "flac", "ogg", "opus"]
         if post.providerKey == .hanime, let direct,
            HanimeGeneratedAPI.permittedStreamURL(direct) {
@@ -1743,6 +1758,8 @@ extension NativeProviderAPI {
             // Posts retain a validated absolute archive attachment URL when
             // available. A missing/removed file is not silently replaced by HTML.
             throw APIError.server("This archive attachment is unavailable. Open the original post to check whether its file is still hosted.")
+        case .spankbang:
+            return try await SpankBangPublicCatalog.resolve(session: session, post: post)
         case .erome:
             return try await EromePublicCatalog.resolve(session: session, post: post)
         case .redgifs:
@@ -2187,6 +2204,235 @@ enum EromePublicCatalog {
     }
 }
 
+/// Reads only the ordinary public catalog/watch markup. No verification
+/// bypass, mirrored origin, or private player endpoint is used.
+enum SpankBangPublicCatalog {
+    private static let origin = URL(string: "https://spankbang.com/")!
+    private static let headers = ["Accept": "text/html,application/xhtml+xml;q=0.9"]
+    private static let siteHosts: Set<String> = ["spankbang.com", "www.spankbang.com"]
+
+    static func catalogURL(query: ParsedQuery, page: Int) throws -> URL {
+        guard (1...100).contains(page) else { throw APIError.invalidResponse }
+        let words = query.included.joined(separator: " ").split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        var components = URLComponents(url: origin, resolvingAgainstBaseURL: false)!
+        if words.isEmpty {
+            components.path = page == 1 ? "/" : "/videos/\(page)/"
+        } else {
+            // A query is one path segment, never another route or host.
+            let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~")
+            let keyword = String(words.prefix(256)).split(separator: " ").compactMap {
+                String($0).addingPercentEncoding(withAllowedCharacters: unreserved)
+            }.joined(separator: "+")
+            components.percentEncodedPath = "/s/\(keyword)/" + (page > 1 ? "\(page)/" : "")
+        }
+        guard let address = components.url else { throw APIError.invalidResponse }
+        return address
+    }
+
+    static func posts(session: URLSession, query: ParsedQuery, page: Int,
+                      immersive: Bool) async throws -> PostPage {
+        let address = try catalogURL(query: query, page: page)
+        let html = try await markup(session: session, url: address)
+        let items = parseCatalog(html)
+        let noMatches = html.range(of: #"(?i)\b(no videos found|no results found|no matching videos)\b"#,
+                                   options: .regularExpression) != nil
+        guard !items.isEmpty || noMatches else {
+            throw APIError.server("SpankBang did not return a readable public video catalog. Open the source in your browser to check access.")
+        }
+        let nextAddress = page < 100 ? try catalogURL(query: query, page: page + 1) : nil
+        let next = !items.isEmpty && nextAddress.map { hasNextPage(html, address: address, expected: $0) } == true
+        return NativeProviderAPI.page(items, hasMore: next, query: query, immersive: immersive)
+    }
+
+    static func parseCatalog(_ html: String) -> [Post] {
+        let anchors = NativeProviderAPI.matches(html, #"(?is)<a\b[^>]*>.*?</a\s*>"#, group: 0)
+        var ordered: [String] = []
+        var posts: [String: Post] = [:]
+        for object in linkedData(html) {
+            guard isVideoObject(object),
+                  let watch = [object["url"], object["mainEntityOfPage"], object["@id"]]
+                    .flatMap({ schemaURLs($0) }).compactMap({ watchURL($0) }).first else { continue }
+            let title = NativeProviderAPI.text(object["name"])
+            let images = [object["thumbnailUrl"], object["thumbnail"], object["image"]]
+                .flatMap { schemaURLs($0) }.compactMap { mediaURL($0, video: false)?.absoluteString }
+            var post = makePost(watch, title: title, image: images.first ?? "")
+            post.tags = NativeProviderAPI.strings(object["keywords"])
+            post.category = NativeProviderAPI.strings(object["genre"]).first
+            if let existing = posts[post.id] {
+                if post.caption?.isEmpty != false { post.caption = existing.caption }
+                if post.thumbUrl.isEmpty { post.thumbUrl = existing.thumbUrl; post.previewUrl = existing.previewUrl }
+                if post.tags.isEmpty { post.tags = existing.tags }
+                if post.category == nil { post.category = existing.category }
+            } else {
+                ordered.append(post.id)
+            }
+            posts[post.id] = post
+        }
+        for anchor in anchors.prefix(2_000) {
+            guard let tag = anchor.firstIndex(of: ">"), let href = attribute(String(anchor[...tag]), "href"),
+                  let watch = watchURL(href) else { continue }
+            let opening = String(anchor[...tag])
+            let imageTag = NativeProviderAPI.matches(anchor, #"(?is)<img\b[^>]*>"#, group: 0).first ?? ""
+            let directImages = ["data-src", "data-original", "data-thumb"].compactMap { attribute(imageTag, $0) }
+            let responsiveImages = ["data-srcset", "srcset"].compactMap { attribute(imageTag, $0) }
+                .flatMap { $0.split(separator: ",") }
+                .compactMap { $0.split(whereSeparator: \.isWhitespace).first.map(String.init) }
+            let image = (directImages + responsiveImages + [attribute(imageTag, "src")].compactMap { $0 })
+                .compactMap { mediaURL($0, video: false)?.absoluteString }.first ?? ""
+            let text = String(anchor[anchor.index(after: tag)...])
+                .replacingOccurrences(of: #"<[^>]*>"#, with: " ", options: .regularExpression)
+            let title = [attribute(opening, "title"), attribute(imageTag, "alt"), decode(text)]
+                .compactMap { $0 }.first { !$0.isEmpty } ?? ""
+            if var existing = posts[watch.id] {
+                if existing.caption?.isEmpty != false, !title.isEmpty { existing.caption = title }
+                if existing.thumbUrl.isEmpty, !image.isEmpty { existing.thumbUrl = image; existing.previewUrl = image }
+                posts[watch.id] = existing
+            } else if !title.isEmpty || !image.isEmpty {
+                ordered.append(watch.id)
+                posts[watch.id] = makePost(watch, title: title, image: image)
+            }
+        }
+        return ordered.prefix(100).compactMap { posts[$0] }
+    }
+
+    static func resolve(session: URLSession, post: Post) async throws -> ResolvedMedia {
+        if let direct = mediaURL(post.mediaUrl, video: true) { return resolved(direct) }
+        guard let watch = watchURL(post.pageUrl), watch.id == post.id else { throw APIError.invalidResponse }
+        let html = try await markup(session: session, url: watch.url)
+        guard let result = declaredVideo(html) else {
+            throw APIError.server("SpankBang did not provide a public native video stream. Open the original post to watch it on the site.")
+        }
+        return result
+    }
+
+    static func declaredVideo(_ html: String) -> ResolvedMedia? {
+        let objects = linkedData(html).filter(isVideoObject)
+        let declared = objects.flatMap { schemaURLs($0["contentUrl"]) }
+        let player = NativeProviderAPI.matches(html, #"(?is)<video\b[^>]*>.*?</video\s*>"#, group: 0)
+            .flatMap { NativeProviderAPI.matches($0, #"(?is)<(?:source|video)\b[^>]*>"#, group: 0) }
+            .compactMap { attribute($0, "src") }
+        let addresses = (declared + player).compactMap { mediaURL($0, video: true) }
+        return (addresses.first { $0.pathExtension.lowercased() == "mp4" } ?? addresses.first).map(resolved)
+    }
+
+    private static func markup(session: URLSession, url: URL) async throws -> String {
+        do {
+            let data = try await NativeProviderAPI.data(session: session, url: url, provider: .spankbang,
+                                                        headers: headers, maxBytes: 4 * 1024 * 1024)
+            return String(decoding: data, as: UTF8.self)
+        } catch APIError.providerStatus(.spankbang, let status) where [401, 403, 451].contains(status) {
+            throw APIError.server("SpankBang blocked native access (HTTP \(status)). Check access on the original site; QuickTick does not bypass verification or regional restrictions.")
+        }
+    }
+
+    private static func makePost(_ watch: (id: String, url: URL), title: String, image: String) -> Post {
+        var post = Post(key: "spankbang:" + watch.id, id: watch.id, provider: Provider.spankbang.rawValue,
+                        previewUrl: image, thumbUrl: image, pageUrl: watch.url.absoluteString, type: "video")
+        post.caption = decode(title)
+        return post
+    }
+
+    private static func watchURL(_ raw: String) -> (id: String, url: URL)? {
+        guard let url = NativeProviderAPI.mediaURL(decode(raw), provider: .spankbang),
+              let host = url.host?.lowercased(), siteHosts.contains(host),
+              url.user == nil, url.password == nil, url.port == nil,
+              var clean = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        let parts = url.path.split(separator: "/")
+        guard parts.count >= 2, parts[1] == "video", (1...20).contains(parts[0].count),
+              parts[0].utf8.allSatisfy({ (48...57).contains($0) || (97...122).contains($0) }) else { return nil }
+        clean.query = nil; clean.fragment = nil
+        guard let canonical = clean.url else { return nil }
+        return (String(parts[0]), canonical)
+    }
+
+    private static func mediaURL(_ raw: String, video: Bool) -> URL? {
+        guard let url = NativeProviderAPI.mediaURL(decode(raw), provider: .spankbang),
+              let host = url.host?.lowercased(), url.user == nil, url.password == nil, url.port == nil,
+              [ "spankbang.com", "sb-cd.com" ].contains(where: { host == $0 || host.hasSuffix("." + $0) }) else { return nil }
+        let extensions = video ? ["mp4", "m4v", "m3u8"] : ["jpg", "jpeg", "png", "webp", "avif"]
+        return extensions.contains(url.pathExtension.lowercased()) ? url : nil
+    }
+
+    private static func resolved(_ url: URL) -> ResolvedMedia {
+        ResolvedMedia(mediaUrl: url.absoluteString, type: url.pathExtension.lowercased() == "m3u8" ? "hls" : "video")
+    }
+
+    private static func linkedData(_ html: String) -> [[String: Any]] {
+        let scripts = NativeProviderAPI.matches(html,
+            #"(?is)<script\b[^>]*\btype\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script\s*>"#)
+        var nodes: [[String: Any]] = []
+        func visit(_ entry: Any, depth: Int) {
+            guard depth < 8, nodes.count < 150 else { return }
+            if let row = entry as? [String: Any] {
+                nodes.append(row)
+                for key in ["@graph", "mainEntity", "itemListElement", "item", "video"] {
+                    if let child = row[key] { visit(child, depth: depth + 1) }
+                }
+            } else if let rows = entry as? [Any] {
+                for child in rows.prefix(150) { visit(child, depth: depth + 1) }
+            }
+        }
+        for script in scripts.prefix(16) {
+            if let object = try? JSONSerialization.jsonObject(with: Data(script.utf8)) { visit(object, depth: 0) }
+        }
+        return nodes
+    }
+
+    private static func isVideoObject(_ object: [String: Any]) -> Bool {
+        NativeProviderAPI.strings(object["@type"]).contains { type in
+            let key = type.lowercased()
+            return key == "videoobject" || key == "https://schema.org/videoobject" || key == "http://schema.org/videoobject"
+        }
+    }
+
+    private static func schemaURLs(_ entry: Any?) -> [String] {
+        let values = entry as? [Any] ?? [entry].compactMap { $0 }
+        return values.prefix(12).flatMap { value -> [String] in
+            if let url = value as? String { return [url] }
+            guard let object = value as? [String: Any] else { return [] }
+            return ["contentUrl", "url", "@id"].compactMap { object[$0] as? String }
+        }
+    }
+
+    private static func hasNextPage(_ html: String, address: URL, expected: URL) -> Bool {
+        // A numbered link to the next page is enough; generic "next" links
+        // (e.g. a carousel or a different query) must not promise a new page.
+        let expectedPath = URLComponents(url: expected, resolvingAgainstBaseURL: false)?.percentEncodedPath
+        return NativeProviderAPI.matches(html, #"(?is)<(?:a|link)\b[^>]*>"#, group: 0).contains { tag in
+            guard let link = attribute(tag, "href"), let url = URL(string: link, relativeTo: address)?.absoluteURL,
+                  url.scheme == "https", let host = url.host?.lowercased(), siteHosts.contains(host),
+                  url.user == nil, url.password == nil, url.port == nil,
+                  let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+                  let expectedPath else { return false }
+            func normalized(_ path: String) -> [String] {
+                // Work segment by segment so an escaped slash remains data.
+                path.split(separator: "/").map {
+                    let segment = String($0).replacingOccurrences(of: "+", with: "%20")
+                    return segment.removingPercentEncoding ?? segment
+                }
+            }
+            return normalized(path) == normalized(expectedPath)
+        }
+    }
+
+    private static func attribute(_ tag: String, _ key: String) -> String? {
+        let escaped = NSRegularExpression.escapedPattern(for: key)
+        let pattern = #"(?is)\s"# + escaped + #"\s*=\s*(?:"([^"]*)"|'([^']*)')"#
+        return (NativeProviderAPI.matches(tag, pattern).first ??
+            NativeProviderAPI.matches(tag, pattern, group: 2).first).map(decode)
+    }
+
+    private static func decode(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 actor RedgifsAuthentication {
     private var token = ""
     private var expiry = Date.distantPast
@@ -2213,10 +2459,11 @@ extension NativeProviderAPI {
     // Creator identities are exact service/user pairs. They are never put into
     // arbitrary URL paths without this validation.
     static func archiveCreatorRoute(_ value: String) -> (service: String, id: String)? {
-        let pieces = value.split(separator: ":").map(String.init)
+        let pieces = value.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
         guard pieces.count == 3, pieces[0] == "creator" else { return nil }
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
-        guard [pieces[1], pieces[2]].allSatisfy({ !$0.isEmpty && $0.unicodeScalars.allSatisfy(allowed.contains) }) else { return nil }
+        guard [pieces[1], pieces[2]].allSatisfy({ !$0.isEmpty && $0.count <= 160 && $0 != "." && $0 != ".." &&
+              $0.unicodeScalars.allSatisfy(allowed.contains) }) else { return nil }
         return (pieces[1], pieces[2])
     }
 
@@ -2234,17 +2481,35 @@ extension NativeProviderAPI {
                 if let list = json as? [[String: Any]] { entries = list }
                 else { entries = rows((json as? [String: Any])?["creators"]) }
                 guard !entries.isEmpty else { throw APIError.invalidResponse }
-                return entries.compactMap { entry in
-                    let name = text(entry["name"]), service = text(entry["service"]), id = text(entry["id"])
+                let creators = entries.compactMap { entry -> ArchiveCreator? in
+                    let name = text(entry["name"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let service = text(entry["service"]).lowercased()
+                    let id = text(entry["id"])
                     guard !name.isEmpty, !service.isEmpty, !id.isEmpty,
                           archiveCreatorRoute("creator:\(service):\(id)") != nil else { return nil }
+                    let favorites = number(entry["favorited"])
                     return ArchiveCreator(name: name, service: service, id: id,
-                                          favorites: Int(number(entry["favorited"])))
+                        favorites: favorites.isFinite ? Int(max(0, min(favorites, 1_000_000_000))) : 0)
                 }
+                guard !creators.isEmpty else { throw APIError.invalidResponse }
+                return creators
             } catch is CancellationError { throw CancellationError() }
-            catch { lastError = error }
+            catch APIError.providerStatus(_, let status) where [401, 403, 451].contains(status) {
+                throw APIError.providerStatus(provider, status)
+            } catch APIError.rateLimited(let source, let deadline) {
+                throw APIError.rateLimited(source, deadline)
+            } catch { lastError = error }
         }
         throw lastError
+    }
+
+    static func archiveVideoTerms(_ query: ParsedQuery) -> [String]? {
+        let marker = "video:"
+        guard query.included.contains(where: { $0.lowercased().hasPrefix(marker) }) else { return nil }
+        return query.included.compactMap { term in
+            let value = term.lowercased().hasPrefix(marker) ? String(term.dropFirst(marker.count)) : term
+            return value.isEmpty ? nil : value
+        }
     }
 
     // Both public archives expose Kemono API v1-style post lists. Treat them
@@ -2257,11 +2522,16 @@ extension NativeProviderAPI {
         // silently lost two pages and made searches appear exhausted. Public
         // archive pagination can also return 404 for deep offsets: rotate a
         // bounded discovery window rather than persisting broken page URLs.
-        let offset = max(0, page - 1) % 60 * 50
+        let pageIndex = max(1, page) - 1
+        let videoTerms = archiveVideoTerms(query)
+        let terms = videoTerms ?? query.included
+        let isSearch = !query.included.isEmpty
+        if isSearch && pageIndex >= 60 { return PostPage(items: [], hasMore: false) }
+        let offset = pageIndex % 60 * 50
         var parameters: [URLQueryItem] = [.init(name: "o", value: String(offset))]
-        let creator = query.included.count == 1 ? archiveCreatorRoute(query.included[0]) : nil
-        if creator == nil, !query.included.isEmpty {
-            parameters.append(.init(name: "q", value: query.included.joined(separator: " ")))
+        let creator = videoTerms == nil && terms.count == 1 ? archiveCreatorRoute(terms[0]) : nil
+        if creator == nil, !terms.isEmpty {
+            parameters.append(.init(name: "q", value: terms.joined(separator: " ")))
         }
         // The archive endpoint is publication-ordered; it does not expose
         // a supported popularity sort, so QuickTick reranks locally.
@@ -2296,22 +2566,35 @@ extension NativeProviderAPI {
                 }
             }
         }
-        let decoded = try JSONSerialization.jsonObject(with: data)
-        let raw: [[String: Any]]
-        if let array = decoded as? [[String: Any]] { raw = array }
-        else if let object = decoded as? [String: Any],
-                let posts = object["posts"] as? [[String: Any]] { raw = posts }
-        else { throw APIError.invalidResponse }
-        let normalized = raw.flatMap { archiveItems($0, provider: provider) }
-        // A fallback without server-side `q` must still honor the user's
-        // search. Otherwise a recoverable 404 silently becomes a wrong feed.
-        let visible = usedFallback && creator == nil
-            ? normalized.filter { post in query.included.allSatisfy { containsKeyword($0, in: post) } }
-            : normalized
-        let total = (decoded as? [String: Any]).map { number($0["true_count"]) } ?? 0
-        // A recovery page is deliberately bounded; do not keep requesting a
-        // broken deep cursor or synthesize infinite duplicates.
-        let hasMore = usedFallback ? false : (total > 0 ? Double(offset + raw.count) < total : raw.count >= 50)
+        func decode(_ bytes: Data) throws -> (rows: [[String: Any]], total: Double) {
+            let decoded = try JSONSerialization.jsonObject(with: bytes)
+            if let array = decoded as? [[String: Any]] { return (array, 0) }
+            if let object = decoded as? [String: Any],
+               let posts = object["posts"] as? [[String: Any]] {
+                return (posts, number(object["true_count"]))
+            }
+            throw APIError.invalidResponse
+        }
+        var (raw, total) = try decode(data)
+        if immersive || videoTerms != nil, !terms.isEmpty, creator == nil, !usedFallback, pageIndex == 0, raw.isEmpty {
+            // The archive keyword index searches post titles, not attachment
+            // filenames. On a valid empty result, look at one bounded recent
+            // page for exact local keyword matches, never after access denial.
+            let recent = try await self.data(session: session,
+                url: url(origin + "/api/v1/posts", [.init(name: "o", value: "0")]),
+                provider: provider, headers: archiveAcceptHeaders)
+            (raw, total) = try decode(recent)
+            usedFallback = true
+        }
+        let localTerms = usedFallback && creator == nil ? terms : []
+        let visible = raw.flatMap {
+            archiveItems($0, provider: provider, immersive: immersive,
+                         videosOnly: videoTerms != nil, locallyMatching: localTerms)
+        }
+        // Pagination is measured in provider posts, not filtered attachments.
+        // Never wrap a typed search to its first page.
+        let moreRows = total > 0 ? Double(offset + raw.count) < total : raw.count >= 50
+        let hasMore = !usedFallback && (!isSearch || pageIndex < 59) && moreRows
         return self.page(visible, hasMore: hasMore, query: query, immersive: immersive)
     }
 
@@ -2357,7 +2640,8 @@ extension NativeProviderAPI {
         return CommentPage(items: items, available: true, message: nil)
     }
 
-    static func archiveItems(_ row: [String: Any], provider: Provider) -> [Post] {
+    static func archiveItems(_ row: [String: Any], provider: Provider, immersive: Bool = false,
+                             videosOnly: Bool = false, locallyMatching: [String] = []) -> [Post] {
         guard provider == .kemono || provider == .coomer else { return [] }
         let service = text(row["service"]).lowercased(), user = text(row["user"])
         let id = text(row["id"]), title = text(row["title"])
@@ -2390,19 +2674,23 @@ extension NativeProviderAPI {
         let timestamp = ISO8601DateFormatter().date(from: published)?.timeIntervalSince1970
         var seen = Set<String>()
         var result: [Post] = []
-        for (index, file) in attachments.prefix(12).enumerated() {
-            let name = text(file["name"]), path = text(file["path"])
-            let ext = (name as NSString).pathExtension.lowercased().isEmpty
-                ? (path as NSString).pathExtension.lowercased() : (name as NSString).pathExtension.lowercased()
-            let kind: String
-            switch ext {
-            case "mp4", "webm", "mov", "m4v": kind = "video"
-            case "gif": kind = "gif"
-            case "mp3", "m4a", "aac", "wav", "aiff", "caf", "flac", "ogg", "opus": kind = "audio"
-            case "jpg", "jpeg", "png", "webp", "avif", "heic": kind = "image"
-            default: continue
+        func mediaKind(_ ext: String) -> String? {
+            switch ext.lowercased() {
+            case "mp4", "webm", "mov", "m4v": "video"
+            case "gif": "gif"
+            case "mp3", "m4a", "aac", "wav", "aiff", "caf", "flac", "ogg", "opus": "audio"
+            case "jpg", "jpeg", "png", "webp", "avif", "heic": "image"
+            default: nil
             }
-            guard let media = archiveMediaURL(path: path, provider: provider), seen.insert(media.absoluteString).inserted else { continue }
+        }
+        // Count eligible media, not covers or ZIPs. Keep each original
+        // attachment index in the stable key across Home and Immersive.
+        for (index, file) in attachments.prefix(256).enumerated() {
+            let name = text(file["name"]), path = text(file["path"])
+            guard let media = archiveMediaURL(path: path, provider: provider),
+                  let kind = mediaKind(media.pathExtension) ?? mediaKind((name as NSString).pathExtension),
+                  !videosOnly || kind == "video",
+                  !immersive || kind == "video" || kind == "gif" else { continue }
             let thumbnail = kind == "image"
                 ? archiveMediaURL(path: path, provider: provider, thumbnail: true)
                 : (kind == "video" ? archiveMediaURL(path: text(file["thumbnail"]), provider: provider) : nil)
@@ -2418,7 +2706,17 @@ extension NativeProviderAPI {
             post.creator = author
             post.category = service
             post.createdAt = timestamp
+            if !locallyMatching.isEmpty {
+                // Use the source filename only as search evidence, not as a
+                // visual-taste tag or a replacement for the source title.
+                var searchable = post
+                searchable.caption = [title, (name as NSString).deletingPathExtension]
+                    .joined(separator: " ")
+                guard locallyMatching.allSatisfy({ containsKeyword($0, in: searchable) }) else { continue }
+            }
+            guard seen.insert(media.absoluteString).inserted else { continue }
             result.append(post)
+            if result.count >= 12 { break }
         }
         return result
     }
@@ -2439,5 +2737,211 @@ extension NativeProviderAPI {
         guard suffix.hasPrefix("/"), !suffix.hasPrefix("//") else { return nil }
         let base = thumbnail ? "https://img.\(domain)/thumbnail/data" : "https://\(domain)/data"
         return URL(string: base + suffix)
+    }
+}
+
+/// Restrict app-owned saves to first-party, standalone video responses.
+/// In particular, a download attribute cannot turn an HLS playlist or a
+/// challenge response into a saved episode.
+enum HanimeWebsiteDownloadPolicy {
+    private static let hosts: Set<String> = ["hanime.tv", "www.hanime.tv", "cdn.hanime.tv", "player.hanime.tv"]
+    private static let extensions: Set<String> = ["mp4", "m4v", "mov"]
+    private static let types: Set<String> = ["video/mp4", "video/x-m4v", "video/quicktime", "application/octet-stream"]
+
+    static func permits(_ url: URL?) -> Bool {
+        guard let url, url.scheme == "https", url.user == nil, url.password == nil, url.port == nil,
+              let host = url.host?.lowercased(), hosts.contains(host) else { return false }
+        return true
+    }
+
+    static func extensionForVideo(response: URLResponse, filename: String) -> String? {
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              permits(http.url), let type = http.mimeType?.lowercased(), types.contains(type) else { return nil }
+        let ext = (filename as NSString).pathExtension.lowercased()
+        if extensions.contains(ext) { return ext }
+        // Some legitimate responses omit a filename. Only use the declared
+        // standalone video MIME type, never a filename from another host.
+        if ext.isEmpty {
+            if type == "video/mp4" { return "mp4" }
+            if type == "video/x-m4v" { return "m4v" }
+            if type == "video/quicktime" { return "mov" }
+        }
+        return nil
+    }
+
+    static func isDirectVideo(_ url: URL?) -> Bool {
+        permits(url) && url.map { extensions.contains($0.pathExtension.lowercased()) } == true
+    }
+}
+
+struct HanimeDownloadWebView: UIViewRepresentable {
+    let url: URL
+    let onStart: @MainActor () -> Void
+    let onError: @MainActor (String) -> Void
+    let onFile: @MainActor (URL) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(owner: self) }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.mediaTypesRequiringUserActionForPlayback = .all
+        let web = WKWebView(frame: .zero, configuration: config)
+        web.navigationDelegate = context.coordinator
+        web.uiDelegate = context.coordinator
+        web.load(URLRequest(url: url))
+        return web
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.owner = self
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.stopLoading()
+        coordinator.cancel()
+    }
+
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+        var owner: HanimeDownloadWebView
+        private var transfer: WKDownload?
+        private var destination: URL?
+        private var lastUserNavigation: Date?
+        private var closed = false
+
+        init(owner: HanimeDownloadWebView) { self.owner = owner }
+
+        private func allowsNavigation(_ url: URL?) -> Bool {
+            guard HanimeWebsiteDownloadPolicy.permits(url), let url else { return false }
+            let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let episode = owner.url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return !path.hasPrefix("videos/hentai/") || path == episode
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            let url = action.request.url
+            guard allowsNavigation(url) else {
+                if action.targetFrame?.isMainFrame != false, action.navigationType == .linkActivated {
+                    owner.onError("This download panel only opens Hanime links.")
+                }
+                decisionHandler(.cancel); return
+            }
+            if action.navigationType == .linkActivated { lastUserNavigation = .now }
+            if action.shouldPerformDownload || (action.navigationType == .linkActivated && HanimeWebsiteDownloadPolicy.isDirectVideo(url)) {
+                decisionHandler(.download)
+            } else {
+                decisionHandler(.allow)
+            }
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigation: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            let response = navigation.response
+            guard allowsNavigation(response.url) else { decisionHandler(.cancel); return }
+            if let http = response as? HTTPURLResponse, http.statusCode >= 400, navigation.isForMainFrame {
+                owner.onError("Hanime did not open this page (HTTP \(http.statusCode)). No video was saved.")
+            }
+            if let http = response as? HTTPURLResponse,
+               http.value(forHTTPHeaderField: "Content-Disposition")?.lowercased().hasPrefix("attachment") == true {
+                decisionHandler(.download)
+            } else {
+                decisionHandler(.allow)
+            }
+        }
+
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            // Keep a first-party Download link that opens a new tab in the
+            // existing panel. Do not send popups to another app.
+            if navigationAction.targetFrame == nil, navigationAction.navigationType == .linkActivated,
+               allowsNavigation(navigationAction.request.url) {
+                lastUserNavigation = .now
+                webView.load(navigationAction.request)
+            }
+            return nil
+        }
+
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            adopt(download)
+        }
+
+        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+            adopt(download)
+        }
+
+        private func adopt(_ download: WKDownload) {
+            let tapped = lastUserNavigation.map { Date.now.timeIntervalSince($0) < 15 } == true
+            let userInitiated: Bool
+            if #available(iOS 18.2, *) { userInitiated = download.isUserInitiated || tapped }
+            else { userInitiated = tapped }
+            guard !closed, transfer == nil else { download.cancel(nil); return }
+            guard userInitiated, HanimeWebsiteDownloadPolicy.permits(download.originalRequest?.url) else {
+                download.cancel(nil)
+                owner.onError("Hanime did not start a supported video download in this panel.")
+                return
+            }
+            lastUserNavigation = nil
+            transfer = download
+            download.delegate = self
+        }
+
+        func download(_ download: WKDownload, willPerformHTTPRedirection response: HTTPURLResponse,
+                      newRequest request: URLRequest, decisionHandler: @escaping (WKDownload.RedirectPolicy) -> Void) {
+            decisionHandler(transfer === download && HanimeWebsiteDownloadPolicy.permits(request.url) ? .allow : .cancel)
+        }
+
+        func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
+                      completionHandler: @escaping (URL?) -> Void) {
+            guard !closed, transfer === download else { completionHandler(nil); return }
+            guard let ext = HanimeWebsiteDownloadPolicy.extensionForVideo(response: response, filename: suggestedFilename) else {
+                transfer = nil
+                completionHandler(nil)
+                owner.onError("Hanime didn’t provide a standalone video file for this download.")
+                return
+            }
+            let file = FileManager.default.temporaryDirectory
+                .appendingPathComponent("quicktick-hanime-" + UUID().uuidString + "." + ext)
+            destination = file
+            owner.onStart()
+            completionHandler(file)
+        }
+
+        func downloadDidFinish(_ download: WKDownload) {
+            guard !closed, transfer === download, let file = destination else { return }
+            transfer = nil; destination = nil
+            owner.onFile(file)
+        }
+
+        func download(_ download: WKDownload, didFailWithError error: any Error, resumeData: Data?) {
+            guard transfer === download else { return }
+            transfer = nil
+            clearTemporaryFile()
+            if !closed { owner.onError("Hanime couldn’t complete the file download. Nothing was saved.") }
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+            let failure = error as NSError
+            if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
+            if transfer == nil, !closed { owner.onError("Could not load the Hanime download page.") }
+        }
+
+        func cancel() {
+            closed = true
+            let active = transfer
+            transfer = nil
+            let file = destination
+            destination = nil
+            if let active {
+                active.cancel { _ in if let file { try? FileManager.default.removeItem(at: file) } }
+            } else if let file {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+
+        private func clearTemporaryFile() {
+            if let destination { try? FileManager.default.removeItem(at: destination) }
+            destination = nil
+        }
     }
 }

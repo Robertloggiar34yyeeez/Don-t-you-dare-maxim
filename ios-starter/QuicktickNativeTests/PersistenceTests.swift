@@ -68,6 +68,53 @@ final class PersistenceTests: XCTestCase {
         XCTAssertFalse(remoteValid)
     }
 
+    func testHanimeWebsiteDownloadLimitsImportsToFirstPartyVideoResponses() throws {
+        func response(_ url: String, _ mime: String, status: Int = 200) throws -> HTTPURLResponse {
+            try XCTUnwrap(HTTPURLResponse(url: try XCTUnwrap(URL(string: url)), statusCode: status,
+                                         httpVersion: nil, headerFields: ["Content-Type": mime]))
+        }
+        let direct = try response("https://cdn.hanime.tv/episode.mp4", "video/mp4")
+        XCTAssertEqual(HanimeWebsiteDownloadPolicy.extensionForVideo(response: direct, filename: "episode.mp4"), "mp4")
+        let playlist = try response("https://hanime.tv/hls/episode.m3u8", "application/vnd.apple.mpegurl")
+        XCTAssertNil(HanimeWebsiteDownloadPolicy.extensionForVideo(response: playlist, filename: "episode.mp4"))
+        let denied = try response("https://cdn.hanime.tv/episode.mp4", "video/mp4", status: 403)
+        XCTAssertNil(HanimeWebsiteDownloadPolicy.extensionForVideo(response: denied, filename: "episode.mp4"))
+        let external = try response("https://cdn.hanime.tv.example.invalid/episode.mp4", "video/mp4")
+        XCTAssertNil(HanimeWebsiteDownloadPolicy.extensionForVideo(response: external, filename: "episode.mp4"))
+        XCTAssertFalse(HanimeWebsiteDownloadPolicy.permits(URL(string: "https://hanime.tv:8443/episode.mp4")))
+        XCTAssertFalse(HanimeWebsiteDownloadPolicy.permits(URL(string: "http://hanime.tv/episode.mp4")))
+    }
+
+    @MainActor func testHanimeWebsiteImportRejectsNonVideoAndPersistsLocalClip() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let fake = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.removeItem(at: fake)
+        }
+        let manager = DownloadManager(resolver: MediaResolver(api: QuicktickAPIClient()), directory: directory)
+        var post = Post(key: "hanime:sample", id: "sample", provider: "Hanime",
+                        pageUrl: "https://hanime.tv/videos/hentai/sample", type: "video")
+        post.caption = "Sample episode"
+        try Data([0xFF, 0xD8, 0xFF]).write(to: fake)
+        do {
+            try await manager.importHanimeWebsiteVideo(fake, for: post)
+            XCTFail("A renamed image must not be added to Downloads.")
+        } catch { XCTAssertTrue(manager.records.isEmpty) }
+
+        let posts = try await UITestMediaFactory.shared.posts(sort: "recommended")
+        let clip = try XCTUnwrap(URL(string: posts[0].mediaUrl))
+        try await manager.importHanimeWebsiteVideo(clip, for: post)
+        let record = try XCTUnwrap(manager.records.first)
+        XCTAssertEqual(record.state, .complete)
+        XCTAssertEqual(record.title, "Sample episode")
+        XCTAssertEqual(record.offlinePost?.stableID, post.stableID)
+        XCTAssertNotEqual(record.localMediaPath, clip.path)
+        XCTAssertNotNil(record.exportURL)
+        let restored = DownloadManager(resolver: MediaResolver(api: QuicktickAPIClient()), directory: directory)
+        XCTAssertEqual(restored.records.first?.offlinePost?.stableID, post.stableID)
+    }
+
     func testLocalMediaDimensionsPersistIntoOfflinePost() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
         try Data([0, 1, 2]).write(to: file)
@@ -107,6 +154,25 @@ final class PersistenceTests: XCTestCase {
         XCTAssertGreaterThan(ShowsGridLayout(availableWidth: 390).cardWidth, 165)
     }
 
+    func testHanimeEpisodeArtworkUsesTitlePosterNeverWidePreview() {
+        let series = "https://example.invalid/series-title.jpg"
+        let poster = "https://example.invalid/episode-title.jpg"
+        let scene = "https://example.invalid/wide-scene.jpg"
+        var episode = Post(key: "hanime:series-2", id: "series-2", provider: "Hanime",
+                           mediaUrl: "https://example.invalid/play.m3u8", previewUrl: scene,
+                           thumbUrl: scene, type: "video")
+        episode.episodeCoverURL = scene
+        episode.episodePosterURL = poster
+        XCTAssertEqual(episode.hanimeEpisodeArtwork(showPoster: series), poster)
+        episode.episodePosterURL = scene
+        XCTAssertEqual(episode.hanimeEpisodeArtwork(showPoster: series), series)
+        episode.episodePosterURL = episode.mediaUrl
+        XCTAssertEqual(episode.hanimeEpisodeArtwork(showPoster: ""), "")
+        episode.seriesPosterURL = scene
+        XCTAssertEqual(Post.hanimeShowPoster(in: [episode]), "")
+        XCTAssertEqual(episode.mediaUrl, "https://example.invalid/play.m3u8")
+    }
+
     func testArtistPredictionUsesCanonicalCreatorIdentity() {
         let creators = [
             ArchiveCreator(name: "Example Artist", service: "fanbox", id: "AbC42", favorites: 1),
@@ -116,10 +182,90 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(ArchiveCreator.suggestions(in: creators, query: "abc42").first?.value, "creator:fanbox:AbC42")
     }
 
+    func testHanimeDownloadSeparatesVideoFilesFromPlaylistsAndPosters() throws {
+        let post = Post(key: "hanime:fixture", id: "fixture", provider: "Hanime", type: "video")
+        let mp4 = try DownloadSourcePolicy.validate(media: ResolvedMedia(
+            mediaUrl: "https://hanime.tv/hls/episode.mp4?token=fixture", type: "hls"), for: post)
+        XCTAssertFalse(mp4.isHLS)
+        let playlist = try DownloadSourcePolicy.validate(media: ResolvedMedia(
+            mediaUrl: "https://hanime.tv/hls/signed-episode?token=fixture", type: "hls"), for: post)
+        XCTAssertTrue(playlist.isHLS)
+        XCTAssertThrowsError(try DownloadSourcePolicy.validate(media: ResolvedMedia(
+            mediaUrl: "https://hanime.tv/hls/poster.webp", type: "hls"), for: post))
+    }
+
+    func testHanimeUsesAdvertisedFirstPartyHLSOrVideoButNeverPosterOrWatchPage() throws {
+        var post = Post(key: "hanime:fixture", id: "fixture", provider: "Hanime", type: "video")
+        for (address, expectsHLS) in [
+            ("https://hanime.tv/hls/episode?token=fixture", true),
+            ("https://cdn.hanime.tv/videos/episode.m3u8", true),
+            ("https://cdn.hanime.tv/videos/episode.mp4", false)
+        ] {
+            post.mediaUrl = address
+            let media = try XCTUnwrap(DownloadSourcePolicy.advertisedHanimeMedia(for: post))
+            XCTAssertEqual(media.mediaUrl, address)
+            XCTAssertEqual(try DownloadSourcePolicy.validate(media: media, for: post).isHLS, expectsHLS)
+        }
+        for address in [
+            "https://cdn.hanime.tv/poster.webp",
+            "https://hanime.tv/videos/hentai/episode",
+            "https://example.test/episode.m3u8"
+        ] {
+            post.mediaUrl = address
+            XCTAssertNil(DownloadSourcePolicy.advertisedHanimeMedia(for: post))
+        }
+    }
+
+    func testHanimeCancellationAllowsImmediateRetryDuringResolution() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let started = expectation(description: "Initial preparation")
+        let cancelled = expectation(description: "Initial resolver cancelled")
+        let retryStarted = expectation(description: "Replacement preparation")
+        let manager = await MainActor.run {
+            DownloadManager(resolver: MediaResolver(api: QuicktickAPIClient()), directory: directory) {
+                post, refresh, _ in
+                XCTAssertTrue(refresh)
+                if post.caption == "Original request" {
+                    started.fulfill()
+                    do { try await Task.sleep(for: .seconds(15)) }
+                    catch {
+                        cancelled.fulfill()
+                        throw error
+                    }
+                } else {
+                    retryStarted.fulfill()
+                    try await Task.sleep(for: .seconds(15))
+                }
+                // No network access: any accidental continuation fails locally.
+                throw URLError(.badURL)
+            }
+        }
+        await MainActor.run {
+            var post = Post(key: "hanime:fixture", id: "fixture", provider: "Hanime", type: "video")
+            post.caption = "Original request"
+            manager.download(post)
+        }
+        await fulfillment(of: [started], timeout: 2)
+        try await MainActor.run {
+            manager.cancel(try XCTUnwrap(manager.records.first))
+            XCTAssertEqual(manager.records.first?.state, .cancelled)
+            manager.retry(try XCTUnwrap(manager.records.first))
+            XCTAssertEqual(manager.records.first?.state, .queued)
+        }
+        await fulfillment(of: [cancelled, retryStarted], timeout: 2)
+        try await MainActor.run {
+            XCTAssertEqual(manager.records.first?.state, .queued, "Old cancellation must not affect the retry.")
+            manager.cancel(try XCTUnwrap(manager.records.first))
+        }
+    }
+
     func testDownloadRetryStopsAfterOneAttemptAndNeverRetriesDenial() {
         XCTAssertTrue(HanimeTransferRetryPolicy.canRetry(reason: "Network connection lost", attempts: 0))
         XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "Network connection lost", attempts: 1))
         XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "HTTP 403", attempts: 0))
+        XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "HTTP 451", attempts: 0))
+        XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "Access denied", attempts: 0))
         XCTAssertFalse(HanimeTransferRetryPolicy.canRetry(reason: "Offline HLS verification failed", attempts: 0))
     }
 
@@ -132,6 +278,27 @@ final class PersistenceTests: XCTestCase {
                            layout.contentWidth, accuracy: 0.01)
             XCTAssertLessThanOrEqual(layout.contentWidth + 32, width + 0.01)
         }
+    }
+
+    func testProtectedHanimeDownloadOffersOnlyItsOriginalSource() {
+        var record = DownloadRecord(key: "hanime:sample", provider: Provider.hanime.rawValue,
+            postID: "sample", title: "Test animation", tags: [], thumbnailRemoteURL: "",
+            kind: .hlsPackage, state: .failed, progress: 0.99, createdAt: .now)
+        record.pageURL = "https://hanime.tv/videos/hentai/sample"
+        record.errorMessage = "Offline video was not saved: " + OfflineHLSReadiness.protectedContentReason
+        XCTAssertTrue(record.isHanimeProtectedOfflineFailure)
+        XCTAssertEqual(record.hanimeSourceURL?.absoluteString, record.pageURL)
+        XCTAssertNil(record.offlinePost)
+        XCTAssertNil(record.exportURL)
+
+        record.errorMessage = OfflineHLSReadiness.hanimeProtectedMessage
+        XCTAssertTrue(record.isHanimeProtectedOfflineFailure)
+        record.pageURL = "https://hanime.tv.invalid/videos/hentai/sample"
+        XCTAssertNil(record.hanimeSourceURL)
+
+        record.errorMessage = "Offline video was not saved: AVAssetCache reports that the video is not playable offline."
+        XCTAssertFalse(record.isHanimeProtectedOfflineFailure)
+        XCTAssertNil(record.offlinePost)
     }
 
     func testHLSOfflineReadinessRequiresExplicitPositiveCacheStatus() {

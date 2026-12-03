@@ -4,7 +4,7 @@
 
 ![Version](https://img.shields.io/badge/version-1.0-8b5cf6) ![iOS](https://img.shields.io/badge/iOS-17%2B-2563eb) ![Build](https://github.com/Robertloggiar34yyeeez/QuickTick/actions/workflows/ios.yml/badge.svg?branch=main)
 
-**Current development version:** v1.0 (build 30). The previously verified v0.9.9 (build 29) source was merged into `main` on October 25, 2026. Its [successful iOS workflow](https://github.com/Robertloggiar34yyeeez/QuickTick/actions/runs/40188749487) built an unsigned IPA and completed its automated iPhone/iPad tests. Real-device performance, model compatibility and external content availability vary and are not guaranteed by CI.
+**Current development version:** v1.2 (build 44). The previously verified v0.9.9 (build 29) source was merged into `main` on October 25, 2026. Its [successful iOS workflow](https://github.com/Robertloggiar34yyeeez/QuickTick/actions/runs/40188749487) built an unsigned IPA and completed its automated iPhone/iPad tests. Real-device performance, model compatibility and external content availability vary and are not guaranteed by CI.
 
 ## Screenshots
 
@@ -26,8 +26,8 @@ These are **actual iOS Simulator screenshots** exported from the successful UI-t
 
 ## Install an IPA
 
-1. Open [GitHub Actions → Native iOS build and IPA](https://github.com/Robertloggiar34yyeeez/QuickTick/actions/workflows/ios.yml) and choose a **successful** run for the version and branch you want.
-2. Under **Artifacts**, download `QuickTick-1.0-unsigned-IPA` from a v1.0 run (while retained by GitHub Actions).
+1. Open [GitHub Actions → Native iOS build and IPA](https://github.com/Robertloggiar34yyeeez/QuickTick/actions/workflows/ios.yml) and choose the version and branch you want. The unsigned IPA uploads before simulator tests. Prefer a **successful** run for a tested build.
+2. Under **Artifacts**, download `QuickTick-1.2-unsigned-IPA` from a v1.2 run (while retained by GitHub Actions).
 3. Extract the archive and sign/sideload the included `.ipa` using a compatible installation method. The IPA is **unsigned**; it will not install directly like an App Store app.
 
 GitHub Actions artifacts are temporary (currently retained for 14 days). This repository does not promise a permanent binary download or App Store distribution. To build from source, open `ios-starter/QuicktickNative.xcodeproj` with a compatible Xcode release on macOS; see [the iOS workflow](.github/workflows/ios.yml) for the exact build pipeline.

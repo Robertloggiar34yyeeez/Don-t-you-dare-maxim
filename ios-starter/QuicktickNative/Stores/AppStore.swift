@@ -98,20 +98,12 @@ final class AppStore: ObservableObject {
     func postForID(_ id: String) -> Post? { postsByID[id] }
     @Published var activeTab = 0 { didSet {
         guard oldValue != activeTab else { return }
-        // Capture Home's last visible video before resetting the outgoing
-        // tab. SwiftUI can mount the returning feed before its geometry
-        // preferences arrive, so relying on Home.onAppear alone to restore
-        // playback leaves a paused player after rapid tab switches.
-        let returningHomeID = activeTab == 0 ? retainedHomePlaybackID : nil
         idleTask?.cancel()
         fullScreenPlaybackID = nil
         protectedHomePostIDs = []
         inlinePlaybackID = nil
         pausedPlaybackID = nil
         players.pauseAll()
-        if let returningHomeID, postsByID[returningHomeID]?.isImmersiveMedia == true {
-            inlinePlaybackID = returningHomeID
-        }
     } }
     @Published var isForeground = true { didSet {
         guard oldValue != isForeground else { return }
@@ -591,6 +583,13 @@ final class AppStore: ObservableObject {
             publishedNextPage = nextPage; publishedQuery = saved.publishedQuery; publishedSort = saved.publishedSort
             hasMore = saved.hasMore; candidateContext = saved.context
             protectedImmersiveIDs = saved.protected; lastError = nil
+            // The outgoing Immersive snapshot may be empty or contain other
+            // posts. Validate the remembered Home video only after restoring
+            // and filtering Home's own snapshot.
+            if tab == 0, let retainedHomePlaybackID,
+               postsByID[retainedHomePlaybackID]?.isImmersiveMedia == true {
+                inlinePlaybackID = retainedHomePlaybackID
+            }
             return (posts.isEmpty && nextPage <= 1) || publishedQuery != queryText || publishedSort != feedSort
         }
         commitSearch(query: "", sort: "recommended")

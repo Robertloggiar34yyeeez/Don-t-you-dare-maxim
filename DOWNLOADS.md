@@ -12,6 +12,10 @@ Persist a local thumbnail copy in the same record/directory so the Downloads fee
 
 For non-DRM HLS that the provider permits to be stored normally, use `AVAssetDownloadURLSession` / `AVAggregateAssetDownloadTask`. Persist the asset package location. Never attempt to remove DRM or bypass access restrictions.
 
+## Hanime’s website downloads
+
+For an episode with a valid Hanime page, QuickTick opens an in-app panel for the site's own Download control. A supported first-party MP4, M4V, or MOV download is verified locally before appearing in Downloads. The website handles access and any applicable download permissions; QuickTick does not import protected HLS packages, inspect browser credentials, or promise a file when the site does not offer one.
+
 ## Offline UI
 
 Downloads must be viewable inside Quicktick in two ways:

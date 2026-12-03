@@ -10,6 +10,9 @@ struct NativeSearchBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var form = SearchDraft()
     @State private var suggestions: [TagSuggestion] = []
+    @State private var displayedSuggestionKey = ""
+    @State private var videoSuggestions: [TagSuggestion] = []
+    @State private var displayedVideoSuggestionKey = ""
     @State private var pornhubCategories = PornhubSearchFilters.commonCategories
     @State private var suggestionsLoading = false
     @State private var suggestionsUnavailable = false
@@ -20,6 +23,12 @@ struct NativeSearchBar: View {
     }
     private var tab: Int { immersive ? 1 : 0 }
     private var isArchive: Bool { store.selectedProvider == .kemono || store.selectedProvider == .coomer }
+    private var browsingPopularArtists: Bool {
+        isArchive && form.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    private var suggestionKey: String {
+        "\(store.selectedProvider.rawValue)|\(form.archiveCreatorReference ?? "")|\(form.text)"
+    }
     var body: some View {
         NavigationStack {
             searchScrollView
@@ -45,15 +54,16 @@ struct NativeSearchBar: View {
             }
             .onAppear(perform: restoreSearchDraft)
             .onDisappear(perform: persistSearchDraft)
-            .task(id: "artist-index-" + store.selectedProvider.rawValue) { await prefetchArtists() }
             .task(id: "pornhub-categories-" + store.selectedProvider.rawValue) { await loadPornhubCategories() }
-            .task(id: store.selectedProvider.rawValue + ":" + form.text) { await updateSuggestions() }
+            .task(id: suggestionKey) { await updateSuggestions() }
+            .task(id: suggestionKey) { await updateVideoSuggestions() }
     }
 
     private var searchForm: some View {
         VStack(alignment: .leading, spacing: 16) {
             inputRow
             if store.selectedProvider == .rule34 || isArchive { autocompleteRow }
+            if isArchive { archiveVideoPredictions }
             if isArchive, let reference = form.archiveCreatorReference {
                 HStack(spacing: 10) {
                     Image(systemName: "person.crop.circle.fill")
@@ -123,7 +133,7 @@ struct NativeSearchBar: View {
             Text("Tap a tag name to remove it. Tap its block icon to include or exclude it.")
                 .font(.caption).foregroundStyle(.secondary)
         } else {
-            Text(isArchive ? "Search post titles or select an artist suggestion to see that creator's posts." :
+            Text(isArchive ? "Search titles or choose an artist. Use video: before a title for videos only, or artist: before an exact artist name." :
                 (store.selectedProvider == .hanime
                  ? "Search by title keywords or tags (for example fantasy, ahegao, or \"dark skin\"). Use -\"tag\" to exclude a tag."
                  : "Search titles and keywords. Use quotes for phrases (\"red hair\") and -\"phrase\" to exclude them."))
@@ -174,7 +184,7 @@ struct NativeSearchBar: View {
                 form.archiveCreatorReference = reference
                 form.archiveCreatorLabel = reference
             }
-            form.text = ""
+            form.text = QueryParser.formatted(ParsedQuery(included: [], excluded: parsed.excluded))
         }
         if store.selectedProvider == .pornhub { form.pornhub = form.pornhub.normalized }
         if store.selectedProvider == .redgifs {
@@ -192,13 +202,6 @@ struct NativeSearchBar: View {
         store.searchDrafts[tab] = form
     }
 
-    private func prefetchArtists() async {
-        #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--ui-testing") { return }
-        #endif
-        if isArchive { await store.api.prefetchArchiveCreators(for: store.selectedProvider) }
-    }
-
     private func loadPornhubCategories() async {
         guard store.selectedProvider == .pornhub else { return }
         if let categories = try? await store.api.pornhubCategories(), !categories.isEmpty {
@@ -207,7 +210,10 @@ struct NativeSearchBar: View {
     }
 
     private func updateSuggestions() async {
+        guard !Task.isCancelled else { return }
+        let key = suggestionKey
         suggestions = []; suggestionsLoading = false; suggestionsUnavailable = false
+        displayedSuggestionKey = key
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--ui-testing") { return }
         #endif
@@ -218,22 +224,76 @@ struct NativeSearchBar: View {
         if provider == .rule34 {
             guard let token = form.text.split(whereSeparator: \.isWhitespace).last else { return }
             query = token.hasPrefix("-") ? String(token.dropFirst()) : String(token)
-        } else { query = form.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard query.count >= 2 else { return }
+        } else {
+            query = form.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let terms = QueryParser.parse(query).included
+            guard query.isEmpty || (!terms.contains(where: { $0.lowercased().hasPrefix("video:") }) &&
+                  ArchiveCreator.predictionTerms(query).joined().count >= 2) else { return }
+        }
+        guard (isArchive && query.isEmpty) || query.count >= 2 else { return }
         do {
-            try await Task.sleep(for: .milliseconds(180))
-            guard !Task.isCancelled else { return }
+            if !query.isEmpty { try await Task.sleep(for: .milliseconds(180)) }
+            guard !Task.isCancelled, key == suggestionKey else { return }
             suggestionsLoading = true
             let values = try await store.api.suggestions(provider: provider, query: query)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, key == suggestionKey else { return }
             suggestions = values; suggestionsLoading = false
         } catch {
-            if !Task.isCancelled {
+            if !Task.isCancelled, key == suggestionKey {
                 suggestions = []; suggestionsLoading = false
                 suggestionsUnavailable = isArchive
             }
         }
     }
+    private func updateVideoSuggestions() async {
+        guard !Task.isCancelled else { return }
+        let key = suggestionKey
+        videoSuggestions = []
+        displayedVideoSuggestionKey = key
+        let query = form.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let provider = store.selectedProvider
+        let terms = QueryParser.parse(query).included
+        guard isArchive, form.archiveCreatorReference == nil, query.count >= 2,
+              !terms.contains(where: { $0.lowercased().hasPrefix("artist:") }) else { return }
+        let knownPosts = Array(store.posts.prefix(180))
+        let values = await store.api.archiveVideoSuggestions(provider: provider, query: query, knownPosts: knownPosts)
+        guard !Task.isCancelled, key == suggestionKey else { return }
+        videoSuggestions = Array(values.prefix(5))
+    }
+
+    @ViewBuilder private var archiveVideoPredictions: some View {
+        if displayedVideoSuggestionKey == suggestionKey, !videoSuggestions.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Video title predictions").font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(videoSuggestions) { item in
+                    Button { selectVideoSuggestion(item) } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "play.rectangle")
+                            Text(item.label).lineLimit(1)
+                            Spacer()
+                            Image(systemName: "arrow.turn.down.left")
+                        }
+                        .font(.subheadline)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(AppTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(QuicktickPressStyle())
+                    .accessibilityIdentifier("archive-video-prediction-\(item.id)")
+                }
+            }
+        }
+    }
+
+    private func selectVideoSuggestion(_ item: TagSuggestion) {
+        guard displayedVideoSuggestionKey == suggestionKey else { return }
+        var parsed = QueryParser.parse(item.value)
+        parsed.excluded = QueryParser.parse(form.text).excluded
+        form.text = QueryParser.formatted(parsed)
+        submit()
+    }
+
     private var inputRow: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
@@ -283,27 +343,84 @@ struct NativeSearchBar: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: focused)
     }
     @ViewBuilder private var autocompleteRow: some View {
-                    if !suggestions.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack { ForEach(suggestions.prefix(isArchive ? 15 : 6)) { item in
-                                Button(item.label) { chooseSuggestion(item) }
-                                    .font(.caption.weight(.medium))
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: 36)
-                                    .background(AppTheme.accent.opacity(0.13), in: Capsule())
-                                    .overlay(Capsule().stroke(AppTheme.accent.opacity(0.25), lineWidth: 1))
-                                    .buttonStyle(QuicktickPressStyle())
-                            } }
+        if displayedSuggestionKey == suggestionKey {
+            if isArchive {
+                archivePredictions
+            } else if !suggestions.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(suggestions.prefix(6)) { item in
+                            Button(item.label) { chooseSuggestion(item) }
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 36)
+                                .background(AppTheme.accent.opacity(0.13), in: Capsule())
+                                .overlay(Capsule().stroke(AppTheme.accent.opacity(0.25), lineWidth: 1))
+                                .buttonStyle(QuicktickPressStyle())
                         }
-                    } else if isArchive && suggestionsLoading {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text("Finding artists…").font(.caption).foregroundStyle(.secondary)
-                        }.accessibilityIdentifier("archive-artist-loading")
-                    } else if isArchive && suggestionsUnavailable {
-                        Text("Artist suggestions are temporarily unavailable. Post search still works.")
-                            .font(.caption).foregroundStyle(.secondary)
                     }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var archivePredictions: some View {
+        if !suggestions.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(browsingPopularArtists
+                     ? (suggestions.contains { $0.count > 0 } ? "Popular artists" : "Artists")
+                     : "Artist predictions")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(suggestions) { item in archiveArtistRow(item) }
+            }
+            .accessibilityIdentifier(browsingPopularArtists ? "archive-popular-artists" : "archive-artist-predictions")
+        } else if suggestionsLoading {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(browsingPopularArtists ? "Loading artists…" : "Finding artists…")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.accessibilityIdentifier("archive-artist-loading")
+        } else if suggestionsUnavailable {
+            Text("Artist listings are temporarily unavailable. You can still search post titles.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func archiveArtistRow(_ item: TagSuggestion) -> some View {
+        Button { chooseSuggestion(item) } label: {
+            HStack(spacing: 10) {
+                archiveArtistAvatar(item)
+                Text(item.label).lineLimit(1)
+                Spacer()
+                Image(systemName: "arrow.turn.down.left")
+                    .foregroundStyle(.secondary)
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 48)
+            .background(AppTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(QuicktickPressStyle())
+        .accessibilityIdentifier("archive-artist-prediction-\(item.id)")
+    }
+
+    private func archiveArtistAvatar(_ item: TagSuggestion) -> some View {
+        AsyncImage(url: item.avatarURL) { phase in
+            if let image = phase.image {
+                image.resizable().scaledToFill()
+            } else {
+                Circle().fill(AppTheme.accent.opacity(0.13))
+                    .overlay {
+                        Image(systemName: "person.fill")
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.accent)
+                    }
+            }
+        }
+        .frame(width: 32, height: 32)
+        .clipShape(Circle())
+        .accessibilityHidden(true)
     }
     private var filterRow: some View {
                     Group { if store.selectedProvider != .pornhub {
@@ -373,11 +490,13 @@ struct NativeSearchBar: View {
         }
     }
     private func chooseSuggestion(_ suggestion: TagSuggestion) {
+        guard suggestionKey == displayedSuggestionKey else { return }
         if isArchive {
             form.archiveCreatorReference = suggestion.value
             form.archiveCreatorLabel = suggestion.label
-            form.text = ""
+            form.text = QueryParser.formatted(ParsedQuery(included: [], excluded: QueryParser.parse(form.text).excluded))
             suggestions = []
+            focused = false
             return
         }
         var parts = form.text.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -406,9 +525,10 @@ struct NativeSearchBar: View {
                 parsed.included.insert("niche:" + niche, at: 0)
             }
             query = QueryParser.formatted(parsed)
+        } else if isArchive, let reference = form.archiveCreatorReference {
+            query = QueryParser.formatted(ParsedQuery(included: [reference], excluded: QueryParser.parse(form.text).excluded))
         } else {
-            query = (isArchive ? form.archiveCreatorReference : nil)
-                ?? form.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            query = form.text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         store.searchDrafts[tab] = form
         store.commitSearch(query: query, sort: form.sort)
@@ -431,17 +551,18 @@ private struct RedgifsSearchNichePicker: View {
     @State private var loading = false
     @State private var error: String?
     @State private var directory: [RedgifsNiche] = []
-    @State private var directoryLoaded = false
+    @State private var directoryQuery: String?
     @State private var searchingDirectory = false
     @State private var directoryError: String?
     @State private var searchRetry = 0
-    private var searching: Bool { !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var directoryTerm: String { DirectorySearch.nicheQuery(search) }
+    private var searching: Bool { !directoryTerm.isEmpty }
+    private var hasCurrentResults: Bool { directoryQuery == directoryTerm }
 
     private var visible: [RedgifsNiche] {
         guard searching else { return niches }
-        let loaded = Dictionary(niches.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let source = directoryLoaded ? directory.map { loaded[$0.id] ?? $0 } : niches
-        return DirectorySearch.niches(source, matching: search)
+        return DirectorySearch.nicheResults(hasCurrentResults ? directory : [],
+                                            loaded: niches, matching: directoryTerm)
     }
 
     var body: some View {
@@ -478,7 +599,7 @@ private struct RedgifsSearchNichePicker: View {
                     .accessibilityIdentifier("redgifs-niche-\(niche.id)")
                 }
                 if searching {
-                    if searchingDirectory || !directoryLoaded && directoryError == nil {
+                    if searchingDirectory || !hasCurrentResults && directoryError == nil {
                         HStack { ProgressView(); Text("Searching all niches…") }
                     } else if let directoryError {
                         Text(directoryError).font(.caption).foregroundStyle(.secondary)
@@ -507,16 +628,18 @@ private struct RedgifsSearchNichePicker: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
             .task { if niches.isEmpty { await loadNextPage() } }
-            .task(id: "\(searching):\(searchRetry)") {
-                guard searching, !directoryLoaded else { searchingDirectory = false; return }
+            .task(id: "\(directoryTerm):\(searchRetry)") {
+                let term = directoryTerm
+                guard !term.isEmpty else { searchingDirectory = false; directoryError = nil; return }
                 searchingDirectory = true; directoryError = nil
                 do {
-                    try await Task.sleep(for: .milliseconds(180))
-                    let result = try await store.api.redgifsNicheDirectory()
+                    try await Task.sleep(for: .milliseconds(260))
+                    let result = try await store.api.searchRedgifsNiches(term)
                     try Task.checkCancellation()
-                    directory = result; directoryLoaded = true; searchingDirectory = false
+                    guard term == directoryTerm else { return }
+                    directory = result; directoryQuery = term; searchingDirectory = false
                 } catch {
-                    if !Task.isCancelled {
+                    if !Task.isCancelled, term == directoryTerm {
                         searchingDirectory = false; directoryError = error.localizedDescription
                     }
                 }

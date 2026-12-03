@@ -30,6 +30,7 @@ struct PostCardView: View {
     @State private var pendingVideoFullscreen = false
     @State private var player: AVPlayer?
     @State private var gifURL: URL?
+    @State private var measuredHomeSize: CGSize?
     @State private var ready = false
     private var shouldSkipIntro: Bool {
         !offline && VideoIntroPolicy.enabled(provider: post.provider, pornhub: skipVideoIntros,
@@ -50,23 +51,36 @@ struct PostCardView: View {
     private var isWebsitePost: Bool { post.providerKey == .hhaven && post.type.lowercased() == "web" }
     private var cardRadius: CGFloat { fullBleed && !AppTheme.isDeSlopified ? 0 : AppTheme.cardRadius }
     private var mediaSize: CGSize {
-        // Reserve the final card bounds from stable post metadata. Delayed
-        // thumbnail/GIF/video dimensions must not resize a visible feed row.
         let kind = post.type.lowercased()
         let defaultAspect: CGFloat = kind == "video" || kind == "web" ? 16 / 9 : (kind == "gif" ? 1 : 4 / 3)
+        if fullBleed {
+            // Reserve bounds from catalog metadata where available. For posts
+            // without dimensions, replace the placeholder with the first
+            // measured size, then retain it through playback/tab changes.
+            let source = post.nativeSize ?? measuredHomeSize
+            return MediaSizing.feedCard(aspect: source.map { $0.width / $0.height } ?? defaultAspect,
+                                        available: available, isStillImage: kind == "image")
+        }
         let aspect = (post.nativeSize.map {
             !offline && kind == "image" && $0.height > $0.width * 4
                 ? CGFloat(2) / 3 : $0.width / $0.height
         }) ?? defaultAspect
-        return fullBleed
-            ? MediaSizing.feedCard(aspect: aspect, available: available)
-            : MediaSizing.size(native: post.nativeSize, aspect: aspect, available: available)
+        return MediaSizing.size(native: post.nativeSize, aspect: aspect, available: available)
+    }
+    private func noteHomeMediaSize(_ size: CGSize) {
+        guard fullBleed, post.nativeSize == nil, measuredHomeSize == nil,
+              size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return }
+        measuredHomeSize = size
     }
     private var playbackTaskID: String {
         "\(store.inlinePlaybackID ?? ""): \(store.pausedPlaybackID ?? ""): \(store.isForeground): \(store.isStudioPresented): \(store.activeTab): \(offline ? "offline" : store.feedRevision.uuidString):\(store.isManualVisualScanRunning):\(autoplayVideos):\(skipVideoIntros):\(skipHavenIntros):\(skipHanimeIntros):\(mediaStreamRetry):\(manualPlaybackRequested)"
     }
 
     var body: some View {
+        cardPlayback
+    }
+
+    private var cardActions: some View {
         cardContent
             .contextMenu {
                 ForEach(creditedArtists.prefix(3), id: \.self) { artist in
@@ -87,6 +101,10 @@ struct PostCardView: View {
                 creditedArtists = ArtistAttribution.credited(in: post, taxonomy: taxonomy)
             }
             .sensoryFeedback(.selection, trigger: store.favorites[post.stableID] != nil)
+    }
+
+    private var cardPresentations: some View {
+        cardActions
             .sheet(isPresented: $comments) { CommentsView(post: post) }
             .sheet(isPresented: $tags) { PostTagsView(post: post) }
             .fullScreenCover(isPresented: $hanimeBrowser) {
@@ -120,6 +138,10 @@ struct PostCardView: View {
                     }
                 }
             }
+    }
+
+    private var cardPlaybackLifecycle: some View {
+        cardPresentations
             .task(id: playbackTaskID) { await reconcilePlayback() }
             .onDisappear {
                 // Home visibility owns the active ID. A delayed disappearance
@@ -130,6 +152,7 @@ struct PostCardView: View {
             // An inactive card has no player and must not receive synthetic
             // Just() emissions whenever its parent recomputes during scroll.
             .onReceive((player?.publisher(for: \.timeControlStatus).eraseToAnyPublisher()) ?? Empty<AVPlayer.TimeControlStatus, Never>(completeImmediately: false).eraseToAnyPublisher()) { playing = $0 == .playing }
+            .onReceive(presentationSizes) { size in noteHomeMediaSize(size) }
             .onReceive((player?.currentItem?.publisher(for: \.status).eraseToAnyPublisher()) ?? Empty<AVPlayerItem.Status, Never>(completeImmediately: false).eraseToAnyPublisher()) { status in
                 if status == .failed {
                     playing = false
@@ -148,6 +171,17 @@ struct PostCardView: View {
                     }
                 }
             }
+    }
+
+    private var presentationSizes: AnyPublisher<CGSize, Never> {
+        guard let item = player?.currentItem else {
+            return Empty<CGSize, Never>(completeImmediately: false).eraseToAnyPublisher()
+        }
+        return item.publisher(for: \AVPlayerItem.presentationSize).eraseToAnyPublisher()
+    }
+
+    private var cardPlayback: some View {
+        cardPlaybackLifecycle
             .onChange(of: comments) { _, shown in
                 if shown {
                     resumeAfterComments = store.pausedPlaybackID != post.stableID &&
@@ -337,13 +371,21 @@ struct PostCardView: View {
                         .opacity(ready && introReady ? 1 : 0)
                 }.frame(width: mediaSize.width, height: mediaSize.height).clipped()
             } else if let gifURL {
-                AnimatedGIFSurface(url: gifURL, playing: playing, naturalAspect: true)
+                AnimatedGIFSurface(url: gifURL, playing: playing, naturalAspect: true,
+                                   onSize: noteHomeMediaSize)
             } else if post.type.lowercased() == "image" {
                 // The source image remains available for full-screen viewing.
                 // A 3x card decode produced ~16 MB textures on iPad and
                 // evicted adjacent previews from the shared 32 MB cache.
                 CachedMediaImage(url: post.cardPreviewURL, preview: post.previewUrl == post.cardPreviewURL ? post.thumbUrl : post.previewUrl,
-                                 pixels: min(1280, Int(mediaSize.width * 2)), comic: true, fill: !offline) { decoded in
+                                 pixels: min(1280, Int((fullBleed ? available.width : mediaSize.width) * 2)),
+                                 comic: true, fill: !offline && !fullBleed,
+                                 onPrimaryDecoded: { decoded in
+                    // The decoded image reflects EXIF rotation. For a comic,
+                    // use the strip's native dimensions to classify its preview.
+                    noteHomeMediaSize(decoded.comic ? decoded.nativeSize
+                        : CGSize(width: decoded.image.width, height: decoded.image.height))
+                }) { decoded in
                     store.notePreviewFingerprint(post, hash: decoded.perceptualHash)
                 }
             } else { PosterView(post: post) { store.notePreviewFingerprint(post, hash: $0.perceptualHash) } }
@@ -516,8 +558,6 @@ struct PostCardView: View {
                 }
             }
             player = p; preparing = false
-            // Playback metadata may arrive seconds later; card geometry stays
-            // fixed so the LazyVStack never jumps while a video starts.
             if store.pausedPlaybackID != post.stableID, store.activeTab == 0 { store.recordImpression(post) }
             while !Task.isCancelled, store.inlinePlaybackID == post.stableID, store.activeTab == playbackTab, store.isForeground {
                 do { try await Task.sleep(for: .seconds(1)) } catch { break }
@@ -555,16 +595,22 @@ private struct FeedDownloadControl: View {
     @State private var taps = 0
     @State private var status: DownloadState?
     @State private var statusLoaded = false
+    @State private var protectedOffline = false
+    @State private var showOfflineLimit = false
+    @State private var showWebsiteDownload = false
+    private var record: DownloadRecord? { manager.records.first { $0.key == post.stableID } }
     private var currentState: DownloadState? {
-        statusLoaded ? status : manager.records.first(where: { $0.key == post.stableID })?.state
+        statusLoaded ? status : record?.state
     }
     private var working: Bool { currentState == .queued || currentState == .downloading }
     private var saved: Bool { currentState == .complete }
     private var failed: Bool { currentState == .failed || currentState == .cancelled }
 
     private func syncStatus() {
-        let latest = manager.records.first(where: { $0.key == post.stableID })?.state
-        if !statusLoaded || latest != status { status = latest }
+        let current = record
+        if !statusLoaded || current?.state != status { status = current?.state }
+        let blocked = current?.isHanimeProtectedOfflineFailure == true
+        if blocked != protectedOffline { protectedOffline = blocked }
         statusLoaded = true
     }
 
@@ -573,8 +619,12 @@ private struct FeedDownloadControl: View {
             taps += 1
             // Resolve the current record on tap; a card can scroll offscreen
             // and return after a background transfer changes state.
-            let record = manager.records.first { $0.key == post.stableID }
-            if let record, record.state == .paused { manager.resume(record) }
+            let record = self.record
+            if HanimeGeneratedAPI.watchURL(for: post) != nil,
+               record == nil || record?.state == .failed || record?.state == .cancelled {
+                showWebsiteDownload = true
+            } else if record?.isHanimeProtectedOfflineFailure == true { showOfflineLimit = true }
+            else if let record, record.state == .paused { manager.resume(record) }
             else if let record, (record.state == .failed || record.state == .cancelled) { manager.retry(record) }
             else if record?.state != .queued && record?.state != .downloading && record?.state != .complete {
                 manager.download(post)
@@ -583,7 +633,7 @@ private struct FeedDownloadControl: View {
             Group {
                 if working { InfinityLoader(size: 22) }
                 else {
-                    Image(systemName: saved ? "checkmark" : failed ? "arrow.clockwise" : "arrow.down.to.line")
+                    Image(systemName: protectedOffline ? "lock" : (saved ? "checkmark" : failed ? "arrow.clockwise" : "arrow.down.to.line"))
                         .font(.system(size: 20, weight: .semibold))
                         .symbolEffect(.bounce, value: taps)
                         .accessibilityHidden(true)
@@ -600,10 +650,18 @@ private struct FeedDownloadControl: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: working)
         .sensoryFeedback(.selection, trigger: taps)
         .accessibilityLabel("Download")
-        .accessibilityValue(working ? "Downloading" : saved ? "Saved" : failed ? "Failed" : "Not downloaded")
+        .accessibilityValue(protectedOffline ? "Offline license unavailable"
+                            : (working ? "Downloading" : saved ? "Saved" : failed ? "Failed" : "Not downloaded"))
         .accessibilityIdentifier("card-download-\(post.stableID)")
         .onAppear(perform: syncStatus)
         .onReceive(manager.catalogDidChange) { syncStatus() }
+        .sheet(isPresented: $showWebsiteDownload) {
+            HanimeWebsiteDownloadSheet(manager: manager, post: post)
+        }
+        .alert("Offline download unavailable", isPresented: $showOfflineLimit) {
+            if HanimeGeneratedAPI.watchURL(for: post) != nil { Button("Download on Hanime") { showWebsiteDownload = true } }
+            Button("OK", role: .cancel) {}
+        } message: { Text(OfflineHLSReadiness.hanimeProtectedMessage) }
     }
 }
 

@@ -108,10 +108,31 @@ struct Post: Codable, Identifiable, Hashable, Sendable, Equatable {
         if let seriesTitle, !seriesTitle.isEmpty { return seriesTitle }
         return (caption ?? hanimeSeriesKey.replacingOccurrences(of: "-", with: " ")).replacingOccurrences(of: #"\s+[0-9]+$"#, with: "", options: .regularExpression)
     }
+    /// Title posters and video stills are separate fields in the Hanime catalog.
+    /// Never fall back to a general-purpose thumbnail or playback media.
+    func hanimeEpisodeArtwork(showPoster: String) -> String {
+        hanimeTitleArtwork(episodePosterURL)
+            ?? hanimeTitleArtwork(seriesPosterURL)
+            ?? hanimeTitleArtwork(showPoster) ?? ""
+    }
+
+    private func hanimeTitleArtwork(_ candidate: String?) -> String? {
+        guard let candidate, !candidate.isEmpty,
+              let url = URL(string: candidate), url.scheme?.lowercased() == "https",
+              url.host != nil, url.user == nil, url.password == nil,
+              candidate != episodeCoverURL, candidate != previewUrl,
+              !["mp4", "m4v", "m3u8", "webm", "mov", "gif"].contains(url.pathExtension.lowercased())
+        else { return nil }
+        return candidate
+    }
+
     static func hanimeShowPoster(in episodes: [Post]) -> String {
-        if let poster = episodes.compactMap(\.seriesPosterURL).first(where: { !$0.isEmpty }) { return poster }
-        let first = episodes.first { $0.hanimeEpisodeNumber == 1 } ?? episodes.first { $0.hanimeEpisodeNumber == nil }
-        return first?.episodePosterURL ?? ""
+        for episode in episodes {
+            if let poster = episode.hanimeTitleArtwork(episode.seriesPosterURL) { return poster }
+        }
+        guard let first = episodes.first(where: { $0.hanimeEpisodeNumber == 1 })
+                ?? episodes.first(where: { $0.hanimeEpisodeNumber == nil }) else { return "" }
+        return first.hanimeTitleArtwork(first.episodePosterURL) ?? ""
     }
     var nativeSize: CGSize? { guard let width, let height, width > 0, height > 0 else { return nil }; return CGSize(width: width, height: height) }
 

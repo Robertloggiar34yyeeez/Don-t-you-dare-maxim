@@ -50,10 +50,16 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     // the progress samples published while a transfer is active.
     let catalogDidChange = PassthroughSubject<Void, Never>()
     var onCompleted: ((Post) -> Void)?
-    private let resolver: MediaResolver
+    typealias ResolveSource = @Sendable (Post, Bool, Int) async throws -> ResolvedMedia
+    private let resolveSource: ResolveSource
     nonisolated let root: URL
     private var tasks: [String: URLSessionTask] = [:]
-    private var preparing = Set<String>()
+    private struct Preparation {
+        let id: UUID
+        let work: Task<Void, Never>
+    }
+    private var preparing: [String: Preparation] = [:]
+    private var deleting = Set<String>()
     private var verifying = Set<String>()
     private var refreshedPornhubTransfers = Set<String>()
     private var hanimeVariantAttempts: [String: Int] = [:]
@@ -79,8 +85,10 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         return AVAssetDownloadURLSession(configuration: config, assetDownloadDelegate: self, delegateQueue: transferDelegateQueue)
     }()
 
-    init(resolver: MediaResolver, directory: URL? = nil) {
-        self.resolver = resolver
+    init(resolver: MediaResolver, directory: URL? = nil, resolveSource: ResolveSource? = nil) {
+        self.resolveSource = resolveSource ?? { post, refresh, variant in
+            try await resolver.resolve(post, refresh: refresh, hanimeVariant: variant)
+        }
         root = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Quicktick/Downloads")
         super.init()
         do {
@@ -147,8 +155,20 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     func restoreTasks() async {
         let files = await directSession.allTasks
         let packages = await hlsSession.allTasks
-        for task in files + packages { if let key = task.taskDescription { tasks[key] = task } }
-        for var record in records where [.downloading, .queued, .paused].contains(record.state) && tasks[record.key] == nil {
+        for task in files + packages {
+            guard let key = task.taskDescription, tasks[key] == nil, preparing[key] == nil,
+                  records.contains(where: { $0.key == key && [.downloading, .paused].contains($0.state) }) else {
+                // Leave a task registered by this process alone; it may be the
+                // same task returned by allTasks during an app activation.
+                if let key = task.taskDescription,
+                   matchesTransfer(key, taskID: task.taskIdentifier, isHLS: task is AVAssetDownloadTask) { continue }
+                task.cancel()
+                continue
+            }
+            tasks[key] = task
+        }
+        for var record in records where [.downloading, .queued, .paused].contains(record.state) &&
+            tasks[record.key] == nil && preparing[record.key] == nil {
             if record.kind == .hlsPackage, record.state != .queued,
                let path = record.localMediaPath, FileManager.default.fileExists(atPath: path) {
                 await finished(record.key, location: URL(fileURLWithPath: path))
@@ -172,10 +192,13 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     }
     #endif
     func download(_ post: Post, refreshSource: Bool = false, hanimeVariant: Int = 0) {
-        guard !metadataFailed, tasks[post.stableID] == nil, !preparing.contains(post.stableID),
-              !verifying.contains(post.stableID), records.first(where: { $0.key == post.stableID })?.state != .complete else { return }
-        if hanimeVariant == 0 { hanimeVariantAttempts.removeValue(forKey: post.stableID) }
-        preparing.insert(post.stableID)
+        let key = post.stableID
+        let existing = records.first(where: { $0.key == key })
+        guard !metadataFailed, tasks[key] == nil, preparing[key] == nil, !deleting.contains(key),
+              !verifying.contains(key), existing?.state != .complete,
+              existing?.isHanimeProtectedOfflineFailure != true else { return }
+        if hanimeVariant == 0 { hanimeVariantAttempts.removeValue(forKey: key) }
+        let preparationID = UUID()
         // Publish the queued state *before* any resolver/network await. Home and
         // Immersive can animate the tap immediately, even on a slow provider.
         let pending: DownloadRecord = {
@@ -188,40 +211,41 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             record.pageURL = post.pageUrl
             return record
         }()
-        upsert(pending)
-        Task {
-            defer { preparing.remove(post.stableID) }
+        let work = Task {
+            defer {
+                if preparing[key]?.id == preparationID { preparing.removeValue(forKey: key) }
+            }
             do {
-                // Each Hanime transfer needs a newly issued signed playlist.
-                // Catalog previews and an AVPlayer's cached URL are not valid
-                // substitutes for a downloadable video package.
+                // Use a supported first-party catalog stream when one is already
+                // advertised. Resolve a fresh source on retry or if the post only
+                // has a poster or watch-page link.
                 let media: ResolvedMedia
-                // Prefer a legitimately advertised standalone video file on
-                // the first attempt. A retry must still resolve a fresh URL.
-                if post.providerKey == .hanime, !refreshSource, hanimeVariant == 0,
-                   let advertised = URL(string: post.mediaUrl),
-                   HanimeGeneratedAPI.permittedStreamURL(advertised),
-                   ["mp4", "m4v"].contains(advertised.pathExtension.lowercased()) {
-                    media = ResolvedMedia(mediaUrl: advertised.absoluteString, type: "video")
+                if !refreshSource, hanimeVariant == 0,
+                   let advertised = DownloadSourcePolicy.advertisedHanimeMedia(for: post) {
+                    media = advertised
                 } else {
-                    media = try await resolver.resolve(post,
-                        refresh: refreshSource || post.providerKey == .hanime,
-                        hanimeVariant: hanimeVariant)
+                    media = try await resolveSource(post, refreshSource || post.providerKey == .hanime, hanimeVariant)
                 }
-                guard records.first(where: { $0.key == post.stableID })?.state == .queued else { return }
+                guard isPreparing(key, id: preparationID) else { return }
                 #if DEBUG
                 if ProcessInfo.processInfo.arguments.contains("--ui-testing"), let file = URL(string: media.mediaUrl), file.isFileURL {
                     let dir = root.appendingPathComponent(Self.safeName(post.stableID))
                     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    let copy = dir.appendingPathComponent("media." + file.pathExtension)
-                    if FileManager.default.fileExists(atPath: copy.path) { try FileManager.default.removeItem(at: copy) }
+                    let copy = dir.appendingPathComponent("media-" + UUID().uuidString + "." + file.pathExtension)
                     try FileManager.default.copyItem(at: file, to: copy)
                     var record = DownloadRecord(key: post.stableID, provider: post.provider, postID: post.id, title: "Saved fixture", tags: post.tags, thumbnailRemoteURL: "", localMediaPath: copy.path, kind: .file, state: .complete, progress: 1, createdAt: .now)
                     record.mediaType = post.type
                     record.mediaWidth = post.width; record.mediaHeight = post.height
                     if post.providerKey == .hanime {
-                        guard await Self.verifyStandaloneVideo(copy) else { throw APIError.server("Invalid local video fixture") }
+                        guard await Self.verifyStandaloneVideo(copy) else {
+                            try? FileManager.default.removeItem(at: copy)
+                            throw APIError.server("Invalid local video fixture")
+                        }
                         record.videoValidationVersion = DownloadRecord.standaloneVideoValidationVersion
+                    }
+                    guard isPreparing(key, id: preparationID) else {
+                        try? FileManager.default.removeItem(at: copy)
+                        return
                     }
                     upsert(record)
                     await measureSize(record.key, at: copy)
@@ -231,7 +255,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 let source = try DownloadSourcePolicy.validate(media: media, for: post)
                 let url = source.url
                 if let host = url.host, let provider = post.providerKey { try await ProviderRequestGate.shared.wait(host: host, provider: provider) }
-                guard records.first(where: { $0.key == post.stableID })?.state == .queued else { return }
+                guard isPreparing(key, id: preparationID) else { return }
                 let hls = source.isHLS
                 var record = pending
                 record.kind = hls ? .hlsPackage : .file
@@ -242,11 +266,14 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     let asset = mediaHeaders.isEmpty ? AVURLAsset(url: url)
                         : AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": mediaHeaders])
                     let configuration = AVAssetDownloadConfiguration(asset: asset, title: record.title)
-                    // Persist the actual preferred video/audio selection rather
-                    // than letting the player choose a new remote rendition.
-                    let selection = try await asset.load(.preferredMediaSelection)
-                    configuration.primaryContentConfiguration.mediaSelections = [selection]
-                    guard records.first(where: { $0.key == post.stableID })?.state == .queued else { return }
+                    if post.providerKey != .hanime {
+                        let selection = try await asset.load(.preferredMediaSelection)
+                        configuration.primaryContentConfiguration.mediaSelections = [selection]
+                        guard isPreparing(key, id: preparationID) else { return }
+                    }
+                    // Leaving Hanime's media selection unset lets AVFoundation
+                    // select its defaults inside the actual download. Loading
+                    // preferredMediaSelection first can probe a short-lived URL.
                     let transfer = hlsSession.makeAssetDownloadTask(downloadConfiguration: configuration)
                     task = transfer
                 } else {
@@ -272,26 +299,114 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 task.taskDescription = record.key
                 record.remoteURL = url.absoluteString; record.state = .downloading
                 record.mediaType = hls || post.providerKey == .hanime ? "video" : media.type
-                tasks[record.key] = task; upsert(record); task.resume()
+                preparing.removeValue(forKey: key)
+                tasks[record.key] = task; upsert(record)
+                guard matchesTransfer(key, taskID: task.taskIdentifier, isHLS: hls) else { return }
+                task.resume()
                 // Artwork is independent of the transfer. Do not keep the
                 // preparation lock held while the thumbnail request runs.
                 Task { await cacheThumbnail(record) }
             } catch {
-                guard records.first(where: { $0.key == post.stableID })?.state == .queued else { return }
-                var record = records.first { $0.key == post.stableID } ?? DownloadRecord(key: post.stableID, provider: post.provider, postID: post.id, title: post.tags.first ?? post.provider, tags: post.tags, thumbnailRemoteURL: post.thumbUrl, kind: .file, state: .failed, progress: 0, createdAt: .now)
+                guard isPreparing(key, id: preparationID) else { return }
+                var record = pending
                 record.state = .failed; record.errorMessage = error.localizedDescription; upsert(record)
             }
         }
+        // Register before publishing so synchronous observers cannot start a
+        // duplicate preparation or cancel only the record, not its work.
+        preparing[key] = Preparation(id: preparationID, work: work)
+        upsert(pending)
     }
-    func pause(_ record: DownloadRecord) { tasks[record.key]?.suspend(); update(record.key) { $0.state = .paused } }
-    func resume(_ record: DownloadRecord) { tasks[record.key]?.resume(); update(record.key) { $0.state = .downloading } }
+    private func isPreparing(_ key: String, id: UUID) -> Bool {
+        !Task.isCancelled && preparing[key]?.id == id &&
+            records.first(where: { $0.key == key })?.state == .queued
+    }
+    private func stopWork(_ key: String) {
+        preparing.removeValue(forKey: key)?.work.cancel()
+        tasks.removeValue(forKey: key)?.cancel()
+        progressGate.clear(key: key)
+    }
+    func pause(_ record: DownloadRecord) {
+        guard let task = tasks[record.key], records.first(where: { $0.key == record.key })?.state == .downloading else { return }
+        task.suspend()
+        update(record.key) { $0.state = .paused }
+    }
+    func resume(_ record: DownloadRecord) {
+        guard let task = tasks[record.key], records.first(where: { $0.key == record.key })?.state == .paused else { return }
+        task.resume()
+        update(record.key) { $0.state = .downloading }
+    }
     func cancel(_ record: DownloadRecord) {
-        tasks.removeValue(forKey: record.key)?.cancel()
-        progressGate.clear(key: record.key)
+        stopWork(record.key)
         update(record.key) { $0.state = .cancelled }
     }
+    /// Imports a local file the user selected after using the website's own
+    /// download flow. This never resolves a remote URL or an HLS playlist.
+    func importHanimeWebsiteVideo(_ source: URL, for post: Post) async throws {
+        let key = post.stableID
+        let previous = records.first { $0.key == key }
+        guard HanimeGeneratedAPI.watchURL(for: post) != nil else {
+            throw APIError.server("A Hanime episode is required.")
+        }
+        guard !metadataFailed, tasks[key] == nil, preparing[key] == nil, !deleting.contains(key),
+              previous?.state != .complete, verifying.insert(key).inserted else {
+            throw APIError.server("This episode already has a saved file or a transfer in progress.")
+        }
+        defer { verifying.remove(key) }
+        let ext = source.pathExtension.lowercased()
+        guard source.isFileURL, ["mp4", "m4v", "mov"].contains(ext) else {
+            throw APIError.server("Choose a downloaded MP4, M4V, or MOV file.")
+        }
+        let directory = root.appendingPathComponent(Self.safeName(key), isDirectory: true)
+        let destination = directory.appendingPathComponent("media-" + UUID().uuidString + "." + ext)
+        var keepDestination = false
+        defer { if !keepDestination { try? FileManager.default.removeItem(at: destination) } }
+        try await Task.detached(priority: .utility) {
+            let scoped = source.startAccessingSecurityScopedResource()
+            defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+            let info = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard info.isRegularFile == true, info.isSymbolicLink != true else { throw URLError(.badURL) }
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: source, to: destination)
+        }.value
+        try Task.checkCancellation()
+        guard await Self.verifyStandaloneVideo(destination) else {
+            throw APIError.server("This file is not a self-contained playable video. Choose the file saved by Hanime’s Download button.")
+        }
+        let dimensions = await Self.localMediaDimensions(destination, type: "video")
+        let bytes = await DownloadSizeReader.shared.bytes(at: destination)
+        try Task.checkCancellation()
+        guard !deleting.contains(key), records.first(where: { $0.key == key }) == previous else {
+            throw APIError.server("The download changed during import. Try again.")
+        }
+        var record = DownloadRecord(key: key, provider: post.provider, postID: post.id,
+            title: post.displayTitle ?? previous?.title ?? post.id, tags: post.tags,
+            thumbnailRemoteURL: post.hanimeEpisodeArtwork(showPoster: ""),
+            thumbnailLocalPath: previous?.thumbnailLocalPath, localMediaPath: destination.path,
+            kind: .file, state: .complete, progress: 1, createdAt: .now)
+        record.mediaType = "video"
+        record.pageURL = post.pageUrl
+        record.videoValidationVersion = DownloadRecord.standaloneVideoValidationVersion
+        record.fileSize = bytes
+        if let dimensions { record.mediaWidth = Double(dimensions.width); record.mediaHeight = Double(dimensions.height) }
+        if record.thumbnailRemoteURL.isEmpty { record.thumbnailRemoteURL = previous?.thumbnailRemoteURL ?? "" }
+        upsert(record)
+        guard !metadataFailed else {
+            records.removeAll { $0.key == key }
+            if let previous { records = Self.newestFirst(records + [previous]) }
+            catalogDidChange.send()
+            throw APIError.server("QuickTick couldn’t save the imported file to Downloads.")
+        }
+        keepDestination = true
+        if let oldPath = previous?.localMediaPath, oldPath != source.path, oldPath.hasPrefix(directory.path + "/") {
+            try? FileManager.default.removeItem(at: URL(fileURLWithPath: oldPath))
+        }
+        onCompleted?(post)
+    }
+
     func retry(_ record: DownloadRecord) {
-        guard !preparing.contains(record.key), !verifying.contains(record.key) else { return }
+        guard !record.isHanimeProtectedOfflineFailure, preparing[record.key] == nil,
+              !verifying.contains(record.key), !deleting.contains(record.key) else { return }
         cancel(record)
         hanimeVariantAttempts.removeValue(forKey: record.key)
         // A previous signed CDN URL may have expired. Recover the provider
@@ -305,7 +420,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                  refreshSource: identity.providerKey != nil)
     }
     func delete(_ record: DownloadRecord) {
-        tasks.removeValue(forKey: record.key)?.cancel()
+        guard !deleting.contains(record.key) else { return }
+        stopWork(record.key)
         do {
             if let path = record.localMediaPath, FileManager.default.fileExists(atPath: path) { try FileManager.default.removeItem(at: URL(fileURLWithPath: path)) }
             let dir = root.appendingPathComponent(Self.safeName(record.key))
@@ -318,12 +434,12 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     /// packages does not block the Downloads scroll view. Commit metadata once.
     func delete(keys: Set<String>) {
         guard !keys.isEmpty else { return }
-        let targets = records.filter { keys.contains($0.key) }
-        for record in targets {
-            tasks.removeValue(forKey: record.key)?.cancel()
-            progressGate.clear(key: record.key)
-        }
-        for index in records.indices where keys.contains(records[index].key) {
+        let targets = records.filter { keys.contains($0.key) && !deleting.contains($0.key) }
+        let targetKeys = Set(targets.map(\.key))
+        guard !targetKeys.isEmpty else { return }
+        deleting.formUnion(targetKeys)
+        for key in targetKeys { stopWork(key) }
+        for index in records.indices where targetKeys.contains(records[index].key) {
             records[index].state = .cancelled
         }
         let storageRoot = root
@@ -342,7 +458,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 }
                 return failures
             }.value
-            records.removeAll { keys.contains($0.key) && failures[$0.key] == nil }
+            records.removeAll { targetKeys.contains($0.key) && failures[$0.key] == nil }
+            deleting.subtract(targetKeys)
             for (key, message) in failures {
                 if let index = records.firstIndex(where: { $0.key == key }) {
                     records[index].state = .failed
@@ -357,8 +474,14 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         guard var record = records.first(where: { $0.key == key }) else { return }
         mutation(&record); upsert(record)
     }
-    private func reportProgress(_ key: String, value: Double, expectedBytes: Int64? = nil) {
-        guard let index = records.firstIndex(where: { $0.key == key }),
+    private func matchesTransfer(_ key: String, taskID: Int, isHLS: Bool) -> Bool {
+        guard let task = tasks[key] else { return false }
+        // The separate file and HLS sessions can issue the same task ID.
+        return task.taskIdentifier == taskID && (task is AVAssetDownloadTask) == isHLS
+    }
+    private func reportProgress(_ key: String, taskID: Int, isHLS: Bool, value: Double, expectedBytes: Int64? = nil) {
+        guard matchesTransfer(key, taskID: taskID, isHLS: isHLS),
+              let index = records.firstIndex(where: { $0.key == key }),
               records[index].state == .downloading else { return }
         // Only live in-memory UI state changes here. Encoding and atomically
         // rewriting downloads.json for every URLSession progress packet caused
@@ -397,7 +520,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             return
         }
         let url = URL(fileURLWithPath: path)
-        let failure = await Self.offlineHLSFailure(url, attempts: 2)
+        let failure = await Self.offlineHLSFailure(url, attempts: 2,
+            requiresVideo: Provider.identify(record.provider) == .hanime)
         let verified = failure == nil
         let bookmark = verified ? try? url.bookmarkData() : nil
         guard records.contains(where: { $0.key == record.key && $0.createdAt == record.createdAt && $0.state == .complete }) else { return }
@@ -438,15 +562,33 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         if record.kind == .hlsPackage {
             // AVFoundation owns the downloaded package. Its local asset cache,
             // not MP4 exportability or a hard-coded extension, decides readiness.
-            if let failure = await Self.offlineHLSFailure(location, attempts: 4) {
+            if let failure = await Self.offlineHLSFailure(location, attempts: 4,
+                requiresVideo: Provider.identify(record.provider) == .hanime) {
                 guard records.contains(where: { $0.key == key && $0.createdAt == record.createdAt &&
                     ($0.state == .downloading || $0.state == .paused) }) else { return }
                 // Retrying the identical package cannot repair offline-cache
                 // validation. End this attempt instead of looping downloads.
                 tasks.removeValue(forKey: key)
+                let protected = failure == OfflineHLSReadiness.protectedContentReason
+                let hanime = Provider.identify(record.provider) == .hanime
+                if protected {
+                    // This is the AVFoundation-owned location for the
+                    // completed transfer. No offline license is available,
+                    // so don't leave an unusable copy occupying storage.
+                    try? FileManager.default.removeItem(at: location)
+                    progressGate.clear(key: key)
+                }
                 update(key) {
                     $0.state = .failed
                     $0.errorMessage = "Offline video was not saved: " + failure
+                    if protected {
+                        $0.progress = 0
+                        $0.fileSize = nil
+                        $0.offlineHLSVerified = false
+                        $0.hlsAssetBookmark = nil
+                        if !FileManager.default.fileExists(atPath: location.path) { $0.localMediaPath = nil }
+                        if hanime { $0.errorMessage = OfflineHLSReadiness.hanimeProtectedMessage }
+                    }
                 }
                 return
             }
@@ -530,7 +672,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
 
     // AVFoundation may publish its persistent cache after task completion.
     // Reopen the *local* URL for each probe; never resolve remote media here.
-    static func offlineHLSFailure(_ url: URL, attempts: Int) async -> String? {
+    static func offlineHLSFailure(_ url: URL, attempts: Int, requiresVideo: Bool = false) async -> String? {
         var failure = "Unknown local asset error."
         for attempt in 0..<max(1, min(4, attempts)) {
             if Task.isCancelled { return "Verification cancelled." }
@@ -538,13 +680,16 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 do { try await Task.sleep(for: .milliseconds(500 * attempt)) }
                 catch { return "Verification cancelled." }
             }
-            if let reason = await inspectLocalHLS(url) { failure = reason }
-            else { return nil }
+            guard let reason = await inspectLocalHLS(url, requiresVideo: requiresVideo) else { return nil }
+            // An offline cache may settle after completion, but rereading
+            // the same protected asset cannot grant an offline license.
+            if reason == OfflineHLSReadiness.protectedContentReason { return reason }
+            failure = reason
         }
         return failure
     }
 
-    private static func inspectLocalHLS(_ url: URL) async -> String? {
+    private static func inspectLocalHLS(_ url: URL, requiresVideo: Bool) async -> String? {
         var directory: ObjCBool = false
         guard url.isFileURL else { return "The destination was not a local file URL." }
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) else {
@@ -557,7 +702,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         let asset = AVURLAsset(url: url)
         do {
             guard try await asset.load(.hasProtectedContent) == false else {
-                return "Protected content requires a provider-supported offline entitlement."
+                return OfflineHLSReadiness.protectedContentReason
             }
             let playable = try await asset.load(.isPlayable)
             guard playable else { return "AVFoundation reports that the local asset is not playable." }
@@ -565,6 +710,10 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             guard duration.isFinite, duration > 0 else { return "The local asset has no valid duration." }
             guard let cache = asset.assetCache else { return "AVFoundation has not exposed a local asset cache." }
             guard cache.isPlayableOffline else { return "AVAssetCache reports that the video is not playable offline." }
+            if requiresVideo {
+                let tracks = try await asset.loadTracks(withMediaType: .video)
+                guard !tracks.isEmpty else { return "The local package has no video track." }
+            }
             for characteristic: AVMediaCharacteristic in [.audible, .visual] {
                 if let group = try await asset.loadMediaSelectionGroup(for: characteristic),
                    !group.options.isEmpty && cache.mediaSelectionOptions(in: group).isEmpty {
@@ -653,8 +802,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             let deadline = NativeProviderAPI.retryDeadline(response)
             Task { @MainActor in
                 await ProviderRequestGate.shared.block(host: host, until: deadline)
-                guard self.tasks[key]?.taskIdentifier == taskID,
-                      self.tasks[key] is URLSessionDownloadTask,
+                guard self.matchesTransfer(key, taskID: taskID, isHLS: false),
                       let record = self.records.first(where: { $0.key == key }) else { return }
                 self.tasks.removeValue(forKey: key)
                 let provider = record.offlinePost?.providerKey ?? Provider(rawValue: record.provider.lowercased()) ?? .rule34
@@ -667,11 +815,11 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             let handle = try FileHandle(forReadingFrom: location)
             let header = handle.readData(ofLength: 256)
             try? handle.close()
+            let provider = Provider.identify(String(key.split(separator: ":", maxSplits: 1).first ?? ""))
             if let reason = DownloadResponseValidator.failure(response: response, header: header,
-                                                              expectedVideo: key.hasPrefix("hanime:")) {
+                                                              expectedVideo: provider == .hanime) {
                 Task { @MainActor in
-                    guard self.tasks[key]?.taskIdentifier == taskID,
-                          self.tasks[key] is URLSessionDownloadTask else { return }
+                    guard self.matchesTransfer(key, taskID: taskID, isHLS: false) else { return }
                     self.failedTransfer(key, reason: reason)
                 }
                 return
@@ -683,8 +831,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             // The temporary file disappears after this callback: move before dispatching to MainActor.
             try FileManager.default.moveItem(at: location, to: file)
             Task { @MainActor in
-                guard self.tasks[key]?.taskIdentifier == taskID,
-                      self.tasks[key] is URLSessionDownloadTask else {
+                guard self.matchesTransfer(key, taskID: taskID, isHLS: false) else {
                     try? FileManager.default.removeItem(at: file)
                     return
                 }
@@ -693,8 +840,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         } catch {
             let message = error.localizedDescription
             Task { @MainActor in
-                guard self.tasks[key]?.taskIdentifier == taskID,
-                      self.tasks[key] is URLSessionDownloadTask else { return }
+                guard self.matchesTransfer(key, taskID: taskID, isHLS: false) else { return }
                 self.failedTransfer(key, reason: message)
             }
         }
@@ -703,9 +849,9 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     /// This starts another actual AVAssetDownloadTask, never a thumbnail transfer.
     private func retryHanimeStream(_ key: String, reason: String) -> Bool {
         guard let record = records.first(where: { $0.key == key }),
-              record.provider.lowercased() == Provider.hanime.rawValue,
+              Provider.identify(record.provider) == .hanime,
               record.state == .downloading,
-              !preparing.contains(key), !verifying.contains(key),
+              preparing[key] == nil, !verifying.contains(key),
               HanimeTransferRetryPolicy.canRetry(reason: reason, attempts: hanimeVariantAttempts[key] ?? 0) else { return false }
         let nextVariant = (hanimeVariantAttempts[key] ?? 0) + 1
         hanimeVariantAttempts[key] = nextVariant
@@ -742,7 +888,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         guard let key = downloadTask.taskDescription else { return }
         let value = totalBytesExpectedToWrite > 0 ? Double(totalBytesWritten) / Double(totalBytesExpectedToWrite) : 0
         guard progressGate.shouldPublish(key: key, progress: value) else { return }
-        Task { @MainActor in self.reportProgress(key,
+        let taskID = downloadTask.taskIdentifier
+        Task { @MainActor in self.reportProgress(key, taskID: taskID, isHLS: false,
             value: value,
             expectedBytes: totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil) }
     }
@@ -753,7 +900,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         // AVFoundation owns HLS .movpkg packages. Retain its destination as
         // soon as it is assigned, including across background relaunches.
         Task { @MainActor in
-            guard self.tasks[key]?.taskIdentifier == taskID else { return }
+            guard self.matchesTransfer(key, taskID: taskID, isHLS: true) else { return }
             self.update(key) { $0.localMediaPath = location.path }
         }
     }
@@ -768,8 +915,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         let loaded = totalTimeRangesLoaded.reduce(0.0) { $0 + $1.timeRangeValue.duration.seconds }
         let value = expected.isFinite && expected > 0 ? min(1, loaded / expected) : 0
         guard progressGate.shouldPublish(key: key, progress: value) else { return }
-        Task { @MainActor in self.reportProgress(key,
-            value: value) }
+        let taskID = assetDownloadTask.taskIdentifier
+        Task { @MainActor in self.reportProgress(key, taskID: taskID, isHLS: true, value: value) }
     }
     nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let key = task.taskDescription else { return }
@@ -781,7 +928,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         let isHLS = task is AVAssetDownloadTask
         let hlsLocation = isHLS ? hlsLocations.take(taskID: taskID) : nil
         Task { @MainActor in
-            guard self.tasks[key]?.taskIdentifier == taskID else { return }
+            guard self.matchesTransfer(key, taskID: taskID, isHLS: isHLS) else { return }
             if let message {
                 if self.retryHanimeStream(key, reason: message) { return }
                 self.tasks.removeValue(forKey: key)
@@ -810,31 +957,47 @@ enum HanimeTransferRetryPolicy {
         guard attempts == 0 else { return false }
         let value = reason.lowercased()
         // Never repeat a denied, protected, rate-limited or invalid transfer.
-        return !["403", "401", "429", "verification", "protected", "not playable", "preview", "webpage", "not a playable", "offline"].contains {
+        return !["403", "401", "429", "451", "forbidden", "unauthorized", "not authorized", "access denied", "verification", "protected", "not playable", "preview", "webpage", "not a playable", "offline"].contains {
             value.contains($0)
         }
     }
 }
 
 enum OfflineHLSReadiness {
+    static let protectedContentReason = "Protected content requires a provider-supported offline entitlement."
+    static let hanimeProtectedMessage = "This Hanime video is protected, and QuickTick has no offline license. Open the original on Hanime to watch it or check for a provider download option."
+
+    static func isProtectedFailure(_ message: String?) -> Bool {
+        guard let message else { return false }
+        return message == hanimeProtectedMessage || message.hasSuffix(protectedContentReason)
+    }
+
     static func isVerified(playable: Bool, duration: Double, cacheReady: Bool?) -> Bool {
         playable && duration.isFinite && duration > 0 && cacheReady == true
     }
 }
 
 enum DownloadSourcePolicy {
+    static func advertisedHanimeMedia(for post: Post) -> ResolvedMedia? {
+        guard post.providerKey == .hanime else { return nil }
+        let media = ResolvedMedia(mediaUrl: post.mediaUrl, type: post.type)
+        return (try? validate(media: media, for: post)) == nil ? nil : media
+    }
+
     static func validate(media: ResolvedMedia, for post: Post) throws -> (url: URL, isHLS: Bool) {
         guard let url = URL(string: media.mediaUrl), url.scheme == "https" else {
             throw URLError(.badURL)
         }
         let fileType = url.pathExtension.lowercased()
-        let isHLS = fileType == "m3u8" || url.path.hasPrefix("/hls/") ||
-            (media.type == "hls" && !["mp4", "m4v", "mov"].contains(fileType))
+        let isVideoFile = ["mp4", "m4v", "mov"].contains(fileType)
+        // The URL suffix wins: a first-party MP4 under /hls/ is still a file.
+        let isHLS = !isVideoFile && (fileType == "m3u8" || url.path.hasPrefix("/hls/") || media.type == "hls")
+        let isHanimePlaylist = fileType == "m3u8" || (fileType.isEmpty && isHLS)
         if post.providerKey == .hanime {
             // An image can be a useful poster, but it must never be marked as
             // the completed offline video. Hanime requires first-party media.
             guard HanimeGeneratedAPI.permittedStreamURL(url),
-                  isHLS || ["mp4", "m4v"].contains(fileType) else {
+                  isHanimePlaylist || ["mp4", "m4v"].contains(fileType) else {
                 throw APIError.server("Hanime returned a preview instead of a video stream. Retry to resolve the HLS source.")
             }
         }

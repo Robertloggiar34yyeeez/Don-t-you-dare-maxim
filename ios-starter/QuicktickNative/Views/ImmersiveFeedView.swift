@@ -1234,9 +1234,11 @@ private struct ImmersiveDownloadControl: View {
     let post: Post
     let active: Bool
     @State private var showError = false
+    @State private var showWebsiteDownload = false
     @State private var taps = 0
     private var record: DownloadRecord? { manager.records.first { $0.key == post.stableID } }
     private var status: String {
+        if record?.isHanimeProtectedOfflineFailure == true { return "Offline license unavailable" }
         switch record?.state {
         case .some(.complete): return "Saved"
         case .some(.queued), .some(.downloading): return "Downloading"
@@ -1248,13 +1250,18 @@ private struct ImmersiveDownloadControl: View {
     var body: some View {
         Button {
             taps += 1
-            if let record, record.state == .paused { manager.resume(record) }
+            if HanimeGeneratedAPI.watchURL(for: post) != nil,
+               record == nil || record?.state == .failed || record?.state == .cancelled {
+                showWebsiteDownload = true
+            } else if record?.isHanimeProtectedOfflineFailure == true { showError = true }
+            else if let record, record.state == .paused { manager.resume(record) }
             else if let record, record.state == .failed || record.state == .cancelled { manager.retry(record) }
             else { manager.download(post) }
         } label: {
             Group {
                 if record?.state == .downloading || record?.state == .queued { InfinityLoader(size: 28) }
-                else { Image(systemName: record?.state == .complete ? "checkmark.circle.fill" : "arrow.down.to.line").font(.system(size: 23, weight: .semibold)) }
+                else { Image(systemName: record?.isHanimeProtectedOfflineFailure == true ? "lock"
+                    : (record?.state == .complete ? "checkmark.circle.fill" : "arrow.down.to.line")).font(.system(size: 23, weight: .semibold)) }
             }.foregroundStyle(.white).frame(width: 56, height: 56).contentShape(Circle())
                 .background(.black.opacity(0.16), in: Circle())
                 .overlay(Circle().strokeBorder(.white.opacity(0.25), lineWidth: 1))
@@ -1263,10 +1270,20 @@ private struct ImmersiveDownloadControl: View {
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: status)
             .sensoryFeedback(.selection, trigger: taps)
             .accessibilityIdentifier(active ? "immersive-Download" : "inactive-Download-\(post.stableID)")
+            .sheet(isPresented: $showWebsiteDownload) {
+                HanimeWebsiteDownloadSheet(manager: manager, post: post)
+            }
             .alert("Download failed", isPresented: $showError) {
-                Button("Retry") { if let record { manager.retry(record) } }
+                if record?.isHanimeProtectedOfflineFailure == true {
+                    if HanimeGeneratedAPI.watchURL(for: post) != nil { Button("Download on Hanime") { showWebsiteDownload = true } }
+                } else {
+                    Button("Retry") { if let record { manager.retry(record) } }
+                }
                 Button("OK", role: .cancel) {}
-            } message: { Text(record?.errorMessage ?? "Please try again.") }
+            } message: {
+                Text(record?.isHanimeProtectedOfflineFailure == true ? OfflineHLSReadiness.hanimeProtectedMessage
+                    : (record?.errorMessage ?? "Please try again."))
+            }
             .onChange(of: record?.state) { _, state in if active, state == .failed { showError = true } }
     }
 }
@@ -1308,6 +1325,7 @@ struct CachedMediaImage: View {
     var fill = false
     var placeholderTitle = ""
     var placeholderProvider = ""
+    var onPrimaryDecoded: ((DecodedMediaImage) -> Void)?
     var onDecoded: ((DecodedMediaImage) -> Void)?
     @State private var decoded: DecodedMediaImage?
     @State private var previewDecoded: DecodedMediaImage?
@@ -1353,7 +1371,13 @@ struct CachedMediaImage: View {
             if decoded == nil, let cached = await MediaImagePipeline.shared.cachedPreview(raw: url), !Task.isCancelled {
                 decoded = cached
             }
-            do { let image = try await MediaImagePipeline.shared.image(raw: url, pixels: pixels, comicPreview: comic); try Task.checkCancellation(); decoded = image; onDecoded?(image) }
+            do {
+                let image = try await MediaImagePipeline.shared.image(raw: url, pixels: pixels, comicPreview: comic)
+                try Task.checkCancellation()
+                decoded = image
+                onPrimaryDecoded?(image)
+                onDecoded?(image)
+            }
             catch { if !Task.isCancelled { failed = true } }
         }
         .task(id: "\(url):\(preview):\(alternatives.joined(separator: "|"))") {

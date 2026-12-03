@@ -358,7 +358,9 @@ struct RootView: View {
                     .frame(maxWidth: 350).padding(.bottom, 10)
             }
         }
-        .animation(reduceMotion ? nil : .spring(response: 0.48, dampingFraction: 0.84),
+        // Swap dock placement with the canvas. A whole-layout transition can
+        // leave a departing dock above its replacement during rapid navigation.
+        .animation(modernUI || reduceMotion ? nil : .spring(response: 0.48, dampingFraction: 0.84),
                    value: sideNavigation)
     }
 
@@ -368,13 +370,22 @@ struct RootView: View {
             .onEnded { swipeTabs($0.translation, vertical: vertical, axisLength: axisLength) }
     }
 
+    // Keep modern iPad navigation targets in the same position while
+    // switching feeds. Only Original UI expands to show transient labels.
+    private var showsExpandedSideDock: Bool { !modernUI && brieflyNamedTab != nil }
+    private var sideDockButtonWidth: CGFloat { showsExpandedSideDock ? 138 : 62 }
+
+    private var dockSelectionStyle: AnyShapeStyle {
+        modernUI ? AnyShapeStyle(AppTheme.accent.opacity(0.35)) : AnyShapeStyle(AppTheme.gradient)
+    }
+
     private func bottomSelectionIndicator(axisLength: CGFloat) -> some View {
         let slotWidth = axisLength / CGFloat(visibleTabIndices.count)
         let center = TabSwipePolicy.indicatorPosition(
             current: store.activeTab, translation: navigationDrag, vertical: false,
             axisLength: axisLength, visibleIndices: visibleTabIndices, accelerated: fastDockEnabled)
         return RoundedRectangle(cornerRadius: modernUI ? 18 : 12, style: .continuous)
-            .fill(AppTheme.gradient)
+            .fill(dockSelectionStyle)
             .frame(width: slotWidth, height: 54)
             .offset(x: center - slotWidth / 2)
             .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86),
@@ -387,8 +398,8 @@ struct RootView: View {
             current: store.activeTab, translation: navigationDrag, vertical: true,
             axisLength: axisLength, visibleIndices: visibleTabIndices, accelerated: fastDockEnabled)
         return RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .fill(AppTheme.gradient)
-            .frame(width: brieflyNamedTab == nil ? 62 : 138, height: 62)
+            .fill(dockSelectionStyle)
+            .frame(width: sideDockButtonWidth, height: 62)
             .offset(y: center - 31)
             .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86),
                        value: store.activeTab)
@@ -418,9 +429,8 @@ struct RootView: View {
             .background {
                 if floating {
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .fill(AppTheme.prefersOpaqueChrome ? AnyShapeStyle(AppTheme.navigationSurface) : AnyShapeStyle(Material.ultraThinMaterial))
-                } else if modernUI && !AppTheme.prefersOpaqueChrome {
-                    Rectangle().fill(.ultraThinMaterial).ignoresSafeArea(edges: .bottom)
+                        .fill(AppTheme.prefersOpaqueChrome
+                              ? AnyShapeStyle(AppTheme.navigationSurface) : AppTheme.dockChromeStyle)
                 } else {
                     AppTheme.navigationSurface.ignoresSafeArea(edges: .bottom)
                 }
@@ -430,7 +440,7 @@ struct RootView: View {
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
                         .stroke(AppTheme.border, lineWidth: 1)
                 } else if modernUI {
-                    Rectangle().fill(.white.opacity(0.15)).frame(height: 0.5)
+                    Rectangle().fill(AppTheme.border).frame(height: 1)
                 } else {
                     AppTheme.gradient.frame(height: 1).opacity(0.55)
                 }
@@ -444,7 +454,7 @@ struct RootView: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("bottom-navigation-bar")
             .id(aiTabVisible ? "five-tabs" : "four-tabs")
-            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .transition(modernUI ? .identity : .move(edge: .bottom).combined(with: .opacity))
     }
 
     private func sideDock(axisLength: CGFloat, immersive: Bool) -> some View {
@@ -453,20 +463,19 @@ struct RootView: View {
             .background(alignment: .top) { sideSelectionIndicator(axisLength: axisLength) }
             .highPriorityGesture(dockDrag(vertical: true, axisLength: axisLength))
             .padding(9)
-            // Immersive playback needs transparent chrome so the video
-            // canvas remains visible underneath the floating navigation.
-            // A simple translucent fill avoids an expensive live blur.
-            .background(immersive ? Color.black.opacity(0.24) : AppTheme.navigationSurface,
+            // Original-mode immersive chrome remains translucent. Modern
+            // mode matches the bottom dock without applying a live blur.
+            .background(immersive && !modernUI ? Color.black.opacity(0.24) : AppTheme.navigationSurface,
                          in: RoundedRectangle(cornerRadius: AppTheme.panelRadius, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: AppTheme.panelRadius, style: .continuous)
-                .stroke(immersive ? .white.opacity(0.16) : AppTheme.border, lineWidth: 1))
+                .stroke(immersive && !modernUI ? .white.opacity(0.16) : AppTheme.border, lineWidth: 1))
             .shadow(color: .black.opacity(immersive || AppTheme.isDeSlopified ? 0 : 0.4), radius: 18, y: 4)
             .sensoryFeedback(.selection,
                 trigger: swipePreview(vertical: true, axisLength: axisLength) ?? store.activeTab)
             .padding(.leading, 12)
             .animation(reduceMotion ? nil : .smooth(duration: 0.28), value: brieflyNamedTab)
             .id(aiTabVisible ? "five-side-tabs" : "four-side-tabs")
-            .transition(.move(edge: .leading).combined(with: .opacity))
+            .transition(modernUI ? .identity : .move(edge: .leading).combined(with: .opacity))
     }
 
     private func swipeTabs(_ translation: CGSize, vertical: Bool, axisLength: CGFloat) {
@@ -519,7 +528,7 @@ struct RootView: View {
                         }
                     }
                         .foregroundStyle(.white)
-                        .frame(width: vertical ? (brieflyNamedTab == nil ? 62 : 138) : 54, height: vertical ? 68 : 52)
+                        .frame(width: vertical ? sideDockButtonWidth : 54, height: vertical ? 68 : 52)
                         .background(AppTheme.gradient, in: RoundedRectangle(cornerRadius: modernUI ? 20 : 17, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 17).stroke(.white.opacity(0.25)))
                         .shadow(color: AppTheme.accent.opacity(AppTheme.isDeSlopified ? 0 : (modernUI ? 0.36 : 0.28)), radius: modernUI ? 18 : 13, y: 3)
@@ -547,7 +556,7 @@ struct RootView: View {
                                         .frame(width: 28)
                                         .transition(.opacity)
                                 }
-                                if brieflyNamedTab == tabID {
+                                if showsExpandedSideDock && brieflyNamedTab == tabID {
                                     Text(tabs[index].0)
                                         .font(.system(size: 15, weight: .semibold, design: .rounded))
                                         .lineLimit(1).minimumScaleFactor(0.85)
@@ -572,7 +581,7 @@ struct RootView: View {
                         }
                     }
                     .foregroundStyle(highlightedTab == tabID ? .white : .white.opacity(0.62))
-                    .frame(width: vertical ? (brieflyNamedTab == nil ? 62 : 138) : nil, height: vertical ? 62 : 54)
+                    .frame(width: vertical ? sideDockButtonWidth : nil, height: vertical ? 62 : 54)
                     .frame(maxWidth: vertical ? nil : .infinity)
                     .contentShape(Rectangle())
                 }
@@ -606,7 +615,7 @@ struct RootView: View {
         if tabID == 3 { downloadsScrollToTop &+= 1 }
         let isRefresh = tabID < 2 && previous == tabID
         tabSelectionTask?.cancel()
-        if previous != tabID, !reduceMotion {
+        if previous != tabID, !reduceMotion, !modernUI {
             tabEntranceOpacity = 0.94
         } else {
             tabEntranceOpacity = 1
@@ -626,7 +635,7 @@ struct RootView: View {
             refreshSpinDegrees = 0
         }
         tabSelectionTask = Task { @MainActor in
-            if previous != tabID {
+            if previous != tabID, !modernUI {
                 await Task.yield()
                 guard !Task.isCancelled else { return }
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
