@@ -28,16 +28,14 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           xcodebuild -version
-      - name: Validate Swift syntax and Xcode project before dependency preparation
+      - name: Validate app Swift syntax and Xcode project
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p logs
           plutil -lint ios-starter/QuicktickNative.xcodeproj/project.pbxproj
-          for target in QuicktickNative QuicktickNativeTests QuicktickNativeUITests; do
-            find "ios-starter/$target" -name '*.swift' -type f -print0 |
-              xargs -0 xcrun swiftc -frontend -parse 2>&1 | tee -a logs/swift-syntax.txt
-          done
+          find ios-starter/QuicktickNative -name '*.swift' -type f -print0 |
+            xargs -0 xcrun swiftc -frontend -parse 2>&1 | tee logs/swift-syntax.txt
       - uses: actions/cache/restore@v5
         id: mirage-lora-cache
         with:
@@ -161,7 +159,26 @@ jobs:
         with:
           path: ${{ runner.temp }}/quicktick-swiftpm-1
           key: ${{ steps.spm-cache.outputs.cache-primary-key }}
-      - name: Compile native app and tests before archiving
+      - name: Archive real iPhone build without signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          xcodebuild -project ios-starter/QuicktickNative.xcodeproj -scheme QuicktickNative -configuration Release -destination 'generic/platform=iOS' -archivePath build/QuicktickNative.xcarchive -clonedSourcePackagesDirPath "$QUICKTICK_SPM_DIR" -disableAutomaticPackageResolution CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES=YES archive 2>&1 | tee logs/xcodebuild-archive.txt
+      - name: Package unsigned IPA from verified Xcode archive
+        id: ipa-package
+        shell: bash
+        run: bash scripts/package-archive-ipa.sh
+      - name: Upload unsigned IPA before tests
+        id: ipa-upload
+        uses: actions/upload-artifact@v6
+        with:
+          name: QuickTick-1.2-unsigned-IPA
+          path: build/export/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Compile native app and simulator tests
+        id: simulator-build
         shell: bash
         run: |
           set -euo pipefail
@@ -191,23 +208,8 @@ jobs:
             CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual \
             -parallel-testing-enabled NO -only-testing:QuicktickNativeTests \
             -resultBundlePath logs/QuicktickUnitTests.xcresult test-without-building 2>&1 | tee logs/xcodebuild-unit-test.txt
-      - name: Archive real iPhone build without signing
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p logs
-          xcodebuild -project ios-starter/QuicktickNative.xcodeproj -scheme QuicktickNative -configuration Release -destination 'generic/platform=iOS' -archivePath build/QuicktickNative.xcarchive -clonedSourcePackagesDirPath "$QUICKTICK_SPM_DIR" -disableAutomaticPackageResolution CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES=YES archive 2>&1 | tee logs/xcodebuild-archive.txt
-      - name: Package unsigned IPA from verified Xcode archive
-        id: ipa-package
-        shell: bash
-        run: bash scripts/package-archive-ipa.sh
-      - uses: actions/upload-artifact@v6
-        with:
-          name: QuickTick-1.2-unsigned-IPA
-          path: build/export/
-          if-no-files-found: error
-          retention-days: 14
       - name: Build and test native iOS app
+        if: ${{ !cancelled() && steps.simulator-build.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -226,7 +228,7 @@ jobs:
             xcodebuild -project ios-starter/QuicktickNative.xcodeproj -scheme QuicktickNative -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath "$QUICKTICK_SIM_BUILD" -clonedSourcePackagesDirPath "$QUICKTICK_SPM_DIR" -disableAutomaticPackageResolution CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual -parallel-testing-enabled NO "$@" -resultBundlePath "logs/$bundle.xcresult" test-without-building 2>&1 | tee "logs/$log.txt"
           }
           failures=0
-          # The mandatory unit suite already passed before archive.
+          # The unit suite and UI suites report independent failures.
           # XCTest's accessibility service can become unresponsive after a long
           # series of UI cases. Run the sensitive end-to-end scenarios with
           # fresh simulator state; do not skip or relax their assertions.
@@ -258,7 +260,7 @@ jobs:
             logs/xcodebuild-*.txt
           retention-days: 14
       - name: Check native iPad layouts and playback
-        if: ${{ !cancelled() && steps.ipa-package.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.simulator-build.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail

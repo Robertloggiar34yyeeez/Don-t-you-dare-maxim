@@ -1439,7 +1439,7 @@ final class NativeProviderAPITests: XCTestCase {
         let (api, session) = client(); defer { session.invalidateAndCancel() }
         let page = try await api.posts(provider: .spankbang,
             query: ParsedQuery(included: ["forest portrait"], excluded: ["blocked studio"]), page: 1)
-        XCTAssertTrue(page.hasMore)
+        XCTAssertEqual(page.hasMore, true)
         XCTAssertEqual(page.items.map(\.id), ["abc"])
         let post = try XCTUnwrap(page.items.first)
         XCTAssertEqual(post.providerKey, .spankbang)
