@@ -37,19 +37,40 @@ struct ArchiveCreator: Codable, Sendable {
         return matches.count == 1 ? matches.first?.reference : nil
     }
 
+    static func predictionTerms(_ query: String) -> [String] {
+        let included = QueryParser.parse(query).included.joined(separator: " ")
+        let name = explicitName(included) ?? included
+        return name.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map { DirectorySearch.normalized(String($0)) }
+            .filter { !$0.isEmpty }
+    }
+
     static func suggestions(in entries: [ArchiveCreator], query: String) -> [TagSuggestion] {
-        let needle = DirectorySearch.normalized(explicitName(query) ?? query)
+        let terms = predictionTerms(query)
+        let needle = terms.joined()
         guard needle.count >= 2 else { return [] }
         let ranked = entries.compactMap { creator -> (ArchiveCreator, Int)? in
             let name = DirectorySearch.normalized(creator.name)
             let identifier = DirectorySearch.normalized(creator.id)
-            let qualified = DirectorySearch.normalized(creator.name + creator.service)
+            let service = DirectorySearch.normalized(creator.service)
             let rank: Int
-            if name == needle || identifier == needle { rank = 0 }
+            if [name, identifier, name + service, service + identifier].contains(needle) { rank = 0 }
             else if name.hasPrefix(needle) { rank = 1 }
             else if identifier.hasPrefix(needle) { rank = 2 }
-            else if name.contains(needle) || qualified.contains(needle) { rank = 3 }
-            else if identifier.contains(needle) { rank = 4 }
+            else if name.contains(needle) || (name + service).contains(needle) { rank = 3 }
+            else if (service + identifier).hasPrefix(needle) { rank = 4 }
+            else if terms.count > 1 {
+                // Completes separate words (e.g. "fix art" → "Fixture Artist")
+                // without matching every creator that shares just one word.
+                var words = (creator.name + " " + creator.service + " " + creator.id)
+                    .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                    .map { DirectorySearch.normalized(String($0)) }
+                for term in terms {
+                    guard let index = words.firstIndex(where: { $0.hasPrefix(term) }) else { return nil }
+                    words.remove(at: index)
+                }
+                rank = 5
+            } else if identifier.contains(needle) { rank = 6 }
             else { return nil }
             return (creator, rank)
         }.sorted { a, b in
@@ -62,6 +83,7 @@ struct ArchiveCreator: Codable, Sendable {
             TagSuggestion(value: $0.0.reference, label: "\($0.0.name) · \($0.0.service)", count: $0.0.favorites)
         }
     }
+
 }
 
 enum APIError: LocalizedError {
@@ -500,7 +522,8 @@ actor QuicktickAPIClient {
         let session = self.session
         let task = Task {
             var resolved = query
-            if !query.included.isEmpty && !query.included.contains(where: {
+            if NativeProviderAPI.archiveVideoTerms(query) == nil,
+               !query.included.isEmpty && !query.included.contains(where: {
                 NativeProviderAPI.archiveCreatorRoute($0) != nil
             }) {
                 let input = query.included.joined(separator: " ")
@@ -538,6 +561,37 @@ actor QuicktickAPIClient {
                 return saved.page
             }
             throw error
+        }
+    }
+
+    func archiveVideoSuggestions(provider: Provider, query: String, knownPosts: [Post] = []) -> [TagSuggestion] {
+        guard provider == .kemono || provider == .coomer else { return [] }
+        let query = QueryParser.parse(query)
+        guard !query.included.contains(where: { $0.lowercased().hasPrefix("artist:") ||
+                                                $0.lowercased().hasPrefix("creator:") }) else { return [] }
+        let words = NativeProviderAPI.archiveVideoTerms(query) ?? query.included
+        let needle = DirectorySearch.normalized(words.joined(separator: " "))
+        guard needle.count >= 2 else { return [] }
+        let threshold = Date.now.addingTimeInterval(-20 * 60)
+        let cached = archivePages.values.filter { $0.expiry > threshold }
+            .sorted { $0.expiry > $1.expiry }.prefix(40).flatMap { $0.page.items }
+        let titles = (Array(knownPosts.prefix(250)) + cached).compactMap { post -> String? in
+            guard post.providerKey == provider, post.type.lowercased() == "video",
+                  let caption = post.caption else { return nil }
+            let title = caption.replacingOccurrences(of: "\"", with: "")
+                .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let key = DirectorySearch.normalized(title)
+            return title.count <= 160 && key.contains(needle) ? title : nil
+        }
+        let matching = titles.sorted { left, right in
+            let a = DirectorySearch.normalized(left), b = DirectorySearch.normalized(right)
+            if a.hasPrefix(needle) != b.hasPrefix(needle) { return a.hasPrefix(needle) }
+            return a == b ? left < right : a < b
+        }
+        var seen = Set<String>()
+        return matching.filter { seen.insert(DirectorySearch.normalized($0)).inserted }.prefix(6).map { title in
+            let video = ParsedQuery(included: ["video:" + title], excluded: [])
+            return TagSuggestion(value: QueryParser.formatted(video), label: title, count: 0)
         }
     }
 
@@ -621,7 +675,9 @@ actor QuicktickAPIClient {
     func suggestions(provider: Provider, query: String) async throws -> [TagSuggestion] {
         guard !query.isEmpty else { return [] }
         if provider == .coomer || provider == .kemono {
+            guard ArchiveCreator.predictionTerms(query).joined().count >= 2 else { return [] }
             let entries = try await creators(for: provider)
+            try Task.checkCancellation()
             return ArchiveCreator.suggestions(in: entries, query: query)
         }
         guard provider == .rule34 else { return [] }

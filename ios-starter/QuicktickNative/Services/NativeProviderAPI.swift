@@ -2502,6 +2502,15 @@ extension NativeProviderAPI {
         throw lastError
     }
 
+    static func archiveVideoTerms(_ query: ParsedQuery) -> [String]? {
+        let marker = "video:"
+        guard query.included.contains(where: { $0.lowercased().hasPrefix(marker) }) else { return nil }
+        return query.included.compactMap { term in
+            let value = term.lowercased().hasPrefix(marker) ? String(term.dropFirst(marker.count)) : term
+            return value.isEmpty ? nil : value
+        }
+    }
+
     // Both public archives expose Kemono API v1-style post lists. Treat them
     // as content sources, never as login credentials or automatic upload targets.
     static func archivePosts(session: URLSession, provider: Provider,
@@ -2512,11 +2521,16 @@ extension NativeProviderAPI {
         // silently lost two pages and made searches appear exhausted. Public
         // archive pagination can also return 404 for deep offsets: rotate a
         // bounded discovery window rather than persisting broken page URLs.
-        let offset = max(0, page - 1) % 60 * 50
+        let pageIndex = max(1, page) - 1
+        let videoTerms = archiveVideoTerms(query)
+        let terms = videoTerms ?? query.included
+        let isSearch = !query.included.isEmpty
+        if isSearch && pageIndex >= 60 { return PostPage(items: [], hasMore: false) }
+        let offset = pageIndex % 60 * 50
         var parameters: [URLQueryItem] = [.init(name: "o", value: String(offset))]
-        let creator = query.included.count == 1 ? archiveCreatorRoute(query.included[0]) : nil
-        if creator == nil, !query.included.isEmpty {
-            parameters.append(.init(name: "q", value: query.included.joined(separator: " ")))
+        let creator = videoTerms == nil && terms.count == 1 ? archiveCreatorRoute(terms[0]) : nil
+        if creator == nil, !terms.isEmpty {
+            parameters.append(.init(name: "q", value: terms.joined(separator: " ")))
         }
         // The archive endpoint is publication-ordered; it does not expose
         // a supported popularity sort, so QuickTick reranks locally.
@@ -2551,22 +2565,35 @@ extension NativeProviderAPI {
                 }
             }
         }
-        let decoded = try JSONSerialization.jsonObject(with: data)
-        let raw: [[String: Any]]
-        if let array = decoded as? [[String: Any]] { raw = array }
-        else if let object = decoded as? [String: Any],
-                let posts = object["posts"] as? [[String: Any]] { raw = posts }
-        else { throw APIError.invalidResponse }
-        let normalized = raw.flatMap { archiveItems($0, provider: provider) }
-        // A fallback without server-side `q` must still honor the user's
-        // search. Otherwise a recoverable 404 silently becomes a wrong feed.
-        let visible = usedFallback && creator == nil
-            ? normalized.filter { post in query.included.allSatisfy { containsKeyword($0, in: post) } }
-            : normalized
-        let total = (decoded as? [String: Any]).map { number($0["true_count"]) } ?? 0
-        // A recovery page is deliberately bounded; do not keep requesting a
-        // broken deep cursor or synthesize infinite duplicates.
-        let hasMore = usedFallback ? false : (total > 0 ? Double(offset + raw.count) < total : raw.count >= 50)
+        func decode(_ bytes: Data) throws -> (rows: [[String: Any]], total: Double) {
+            let decoded = try JSONSerialization.jsonObject(with: bytes)
+            if let array = decoded as? [[String: Any]] { return (array, 0) }
+            if let object = decoded as? [String: Any],
+               let posts = object["posts"] as? [[String: Any]] {
+                return (posts, number(object["true_count"]))
+            }
+            throw APIError.invalidResponse
+        }
+        var (raw, total) = try decode(data)
+        if immersive || videoTerms != nil, !terms.isEmpty, creator == nil, !usedFallback, pageIndex == 0, raw.isEmpty {
+            // The archive keyword index searches post titles, not attachment
+            // filenames. On a valid empty result, look at one bounded recent
+            // page for exact local keyword matches, never after access denial.
+            let recent = try await self.data(session: session,
+                url: url(origin + "/api/v1/posts", [.init(name: "o", value: "0")]),
+                provider: provider, headers: archiveAcceptHeaders)
+            (raw, total) = try decode(recent)
+            usedFallback = true
+        }
+        let localTerms = usedFallback && creator == nil ? terms : []
+        let visible = raw.flatMap {
+            archiveItems($0, provider: provider, immersive: immersive,
+                         videosOnly: videoTerms != nil, locallyMatching: localTerms)
+        }
+        // Pagination is measured in provider posts, not filtered attachments.
+        // Never wrap a typed search to its first page.
+        let moreRows = total > 0 ? Double(offset + raw.count) < total : raw.count >= 50
+        let hasMore = !usedFallback && (!isSearch || pageIndex < 59) && moreRows
         return self.page(visible, hasMore: hasMore, query: query, immersive: immersive)
     }
 
@@ -2612,7 +2639,8 @@ extension NativeProviderAPI {
         return CommentPage(items: items, available: true, message: nil)
     }
 
-    static func archiveItems(_ row: [String: Any], provider: Provider) -> [Post] {
+    static func archiveItems(_ row: [String: Any], provider: Provider, immersive: Bool = false,
+                             videosOnly: Bool = false, locallyMatching: [String] = []) -> [Post] {
         guard provider == .kemono || provider == .coomer else { return [] }
         let service = text(row["service"]).lowercased(), user = text(row["user"])
         let id = text(row["id"]), title = text(row["title"])
@@ -2645,19 +2673,23 @@ extension NativeProviderAPI {
         let timestamp = ISO8601DateFormatter().date(from: published)?.timeIntervalSince1970
         var seen = Set<String>()
         var result: [Post] = []
-        for (index, file) in attachments.prefix(12).enumerated() {
-            let name = text(file["name"]), path = text(file["path"])
-            let ext = (name as NSString).pathExtension.lowercased().isEmpty
-                ? (path as NSString).pathExtension.lowercased() : (name as NSString).pathExtension.lowercased()
-            let kind: String
-            switch ext {
-            case "mp4", "webm", "mov", "m4v": kind = "video"
-            case "gif": kind = "gif"
-            case "mp3", "m4a", "aac", "wav", "aiff", "caf", "flac", "ogg", "opus": kind = "audio"
-            case "jpg", "jpeg", "png", "webp", "avif", "heic": kind = "image"
-            default: continue
+        func mediaKind(_ ext: String) -> String? {
+            switch ext.lowercased() {
+            case "mp4", "webm", "mov", "m4v": "video"
+            case "gif": "gif"
+            case "mp3", "m4a", "aac", "wav", "aiff", "caf", "flac", "ogg", "opus": "audio"
+            case "jpg", "jpeg", "png", "webp", "avif", "heic": "image"
+            default: nil
             }
-            guard let media = archiveMediaURL(path: path, provider: provider), seen.insert(media.absoluteString).inserted else { continue }
+        }
+        // Count eligible media, not covers or ZIPs. Keep each original
+        // attachment index in the stable key across Home and Immersive.
+        for (index, file) in attachments.prefix(256).enumerated() {
+            let name = text(file["name"]), path = text(file["path"])
+            guard let media = archiveMediaURL(path: path, provider: provider),
+                  let kind = mediaKind(media.pathExtension) ?? mediaKind((name as NSString).pathExtension),
+                  !videosOnly || kind == "video",
+                  !immersive || kind == "video" || kind == "gif" else { continue }
             let thumbnail = kind == "image"
                 ? archiveMediaURL(path: path, provider: provider, thumbnail: true)
                 : (kind == "video" ? archiveMediaURL(path: text(file["thumbnail"]), provider: provider) : nil)
@@ -2673,7 +2705,17 @@ extension NativeProviderAPI {
             post.creator = author
             post.category = service
             post.createdAt = timestamp
+            if !locallyMatching.isEmpty {
+                // Use the source filename only as search evidence, not as a
+                // visual-taste tag or a replacement for the source title.
+                var searchable = post
+                searchable.caption = [title, (name as NSString).deletingPathExtension]
+                    .joined(separator: " ")
+                guard locallyMatching.allSatisfy({ containsKeyword($0, in: searchable) }) else { continue }
+            }
+            guard seen.insert(media.absoluteString).inserted else { continue }
             result.append(post)
+            if result.count >= 12 { break }
         }
         return result
     }

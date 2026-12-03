@@ -58,7 +58,24 @@ private final class NativeProviderProtocol: URLProtocol, @unchecked Sendable {
                 client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: [:])!, cacheStoragePolicy: .notAllowed)
                 client?.urlProtocolDidFinishLoading(self); return
             }
-            payload = #"{"posts":[{"id":"p100","service":"fanbox","user":"42","title":"Cosplay fantasy portrait","artist":"Fixture Artist","published":"2026-09-01T10:00:00Z","file":{"name":"portrait.jpg","path":"/ab/cd.jpg"},"attachments":[{"name":"clip.mp4","path":"/ab/ef.mp4"},{"name":"sound.mp3","path":"/ab/sound.mp3"},{"name":"archive.zip","path":"/ab/ignored.zip"}]}]}"#
+            let query = parts.first(where: { $0.name == "q" })?.value
+            if query == "filename studio" {
+                payload = #"{"posts":[]}"#
+            } else if query == "Late Cover Walk" || query == nil && path == "/api/v1/posts" &&
+                        parts.contains(where: { $0.name == "o" && $0.value == "0" }) &&
+                        Self.log.snapshot().contains(where: { logged in
+                            logged.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?
+                                .queryItems?.contains(where: { $0.name == "q" && $0.value == "filename studio" }) == true
+                        }) {
+                let covers = (0..<16).map { ["name": "cover-\($0).jpg", "path": "/ab/cover-\($0).jpg"] }
+                let attachments = covers + [["name": "filename studio.preview", "path": "/ab/late-clip.mp4"],
+                                            ["name": "unrelated.gif", "path": "/ab/late-loop.gif"]]
+                let fixture: [String: Any] = ["posts": [["id": "p200", "service": "fanbox",
+                    "user": "42", "title": "Late Cover Walk", "attachments": attachments]]]
+                payload = String(decoding: try! JSONSerialization.data(withJSONObject: fixture), as: UTF8.self)
+            } else {
+                payload = #"{"posts":[{"id":"p100","service":"fanbox","user":"42","title":"Cosplay fantasy portrait","artist":"Fixture Artist","published":"2026-09-01T10:00:00Z","file":{"name":"portrait.jpg","path":"/ab/cd.jpg"},"attachments":[{"name":"clip.mp4","path":"/ab/ef.mp4"},{"name":"sound.mp3","path":"/ab/sound.mp3"},{"name":"archive.zip","path":"/ab/ignored.zip"}]}]}"#
+            }
         }
         else if ["coomer.st", "kemono.cr"].contains(host), path.hasSuffix("/comments") {
             payload = #"[{"id":"1","author":"Visitor","content":"Amazing post","created_at":"2026-09-01"}]"#
@@ -879,6 +896,28 @@ final class NativeProviderAPITests: XCTestCase {
         }
     }
 
+    func testArchiveArtistPredictionsCompleteWordsAndPreserveExclusions() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        for provider in [Provider.kemono, .coomer] {
+            NativeProviderProtocol.log.reset()
+            let incomplete = try await api.suggestions(provider: provider, query: "artist: f")
+            XCTAssertTrue(incomplete.isEmpty)
+            XCTAssertTrue(NativeProviderProtocol.log.snapshot().isEmpty,
+                          "Do not fetch a directory for a prefix with fewer than two searchable characters")
+            let matches = try await api.suggestions(provider: provider,
+                query: #"artist:fix art -"unwanted studio""#)
+            let chosen = try XCTUnwrap(matches.first)
+            XCTAssertEqual(chosen.value, "creator:fanbox:42")
+            let qualified = try await api.suggestions(provider: provider, query: "artist:fanbox:42")
+            XCTAssertEqual(qualified.first?.value, chosen.value)
+            let feed = try await api.posts(provider: provider,
+                query: ParsedQuery(included: [chosen.value], excluded: ["cosplay"]), page: 1)
+            XCTAssertEqual(feed.items.count, 0)
+            XCTAssertEqual(NativeProviderProtocol.log.snapshot().map { $0.url?.path },
+                           ["/api/v1/creators", "/api/v1/fanbox/user/42/posts"])
+        }
+    }
+
     func testAmbiguousArchiveArtistNeedsExactSelection() {
         let artists = [
             ArchiveCreator(name: "Same Name", service: "fanbox", id: "AbC42", favorites: 1),
@@ -889,6 +928,51 @@ final class NativeProviderAPITests: XCTestCase {
         XCTAssertEqual(ArchiveCreator.suggestions(in: artists, query: "artist:same").count, 2)
         XCTAssertNil(NativeProviderAPI.archiveCreatorRoute("creator:fanbox:.."))
         XCTAssertNil(NativeProviderAPI.archiveCreatorRoute("creator::fanbox:42"))
+    }
+
+    func testArchiveVideoSearchFindsLateAttachmentsAndPredictsTitlesWithoutNewRequests() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        for provider in [Provider.coomer, .kemono] {
+            NativeProviderProtocol.log.reset()
+            let source = try await api.posts(provider: provider,
+                query: QueryParser.parse("Late Cover Walk"), page: 1, immersive: true)
+            XCTAssertEqual(source.items.map(\.type), ["video", "gif"])
+            XCTAssertEqual(source.items.first?.stableID, "\(provider.rawValue):fanbox:42:p200:16")
+            let before = NativeProviderProtocol.log.snapshot().count
+            let suggestions = await api.archiveVideoSuggestions(provider: provider, query: "late cov")
+            XCTAssertEqual(NativeProviderProtocol.log.snapshot().count, before)
+            let suggestion = try XCTUnwrap(suggestions.first)
+            XCTAssertEqual(suggestion.label, "Late Cover Walk")
+            let predicted = try await api.posts(provider: provider,
+                query: QueryParser.parse(suggestion.value), page: 1)
+            XCTAssertEqual(predicted.items.map(\.type), ["video"], "Pick a video title even on Home")
+            XCTAssertEqual(predicted.items.first?.stableID, source.items.first?.stableID)
+            XCTAssertTrue(predicted.items.first?.mediaUrl.hasSuffix("/ab/late-clip.mp4") == true)
+            let resolved = try await api.resolveMedia(try XCTUnwrap(predicted.items.first))
+            XCTAssertEqual(resolved.type, "video")
+            let query = NativeProviderProtocol.log.snapshot().last?.url
+                .flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems
+            XCTAssertEqual(query?.first(where: { $0.name == "q" })?.value, "Late Cover Walk")
+        }
+    }
+
+    func testArchiveVideoSearchUsesFilenameOnlyForBoundedEmptyTitleIndexFallback() async throws {
+        let (api, session) = client(); defer { session.invalidateAndCancel() }
+        for provider in [Provider.kemono, .coomer] {
+            NativeProviderProtocol.log.reset()
+            let result = try await api.posts(provider: provider,
+                query: QueryParser.parse("video:filename studio"), page: 1)
+            XCTAssertEqual(result.items.map(\.type), ["video"])
+            XCTAssertEqual(result.items.first?.caption, "Late Cover Walk")
+            XCTAssertEqual(result.hasMore, false)
+            let requests = NativeProviderProtocol.log.snapshot()
+            XCTAssertEqual(requests.map { $0.url?.path }, ["/api/v1/posts", "/api/v1/posts"])
+            let queries = requests.map { request in
+                request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?
+                    .queryItems?.first(where: { $0.name == "q" })?.value
+            }
+            XCTAssertEqual(queries, ["filename studio", nil])
+        }
     }
 
     func testKemonoRecoverable404ReturnsBoundedLocallyFilteredPosts() async throws {
