@@ -2892,7 +2892,7 @@ struct HanimeDownloadWebView: UIViewRepresentable {
         }
 
         func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
-                      completionHandler: @escaping (URL?) -> Void) {
+                      completionHandler: @escaping @MainActor @Sendable (URL?) -> Void) {
             guard !closed, transfer === download else { completionHandler(nil); return }
             guard let ext = HanimeWebsiteDownloadPolicy.extensionForVideo(response: response, filename: suggestedFilename) else {
                 transfer = nil
