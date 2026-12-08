@@ -400,7 +400,10 @@ final class AppStore: ObservableObject {
         if activeTab < 2, startupProvider == selectedProvider, startupQuery == queryText,
            startupSort == feedSort, startupMediaOnly == (activeTab == 1), !cached.isEmpty {
             let banned = exclusions + QueryParser.parse(queryText).excluded + tasteChoice(for: selectedProvider).notInto
-            let visible = cached.filter { !RecommendationTagRules.rejects($0, exclusions: banned) }
+            let visible = cached.filter {
+                $0.providerKey == startupProvider && (!startupMediaOnly || $0.isImmersiveMedia)
+                    && !RecommendationTagRules.rejects($0, exclusions: banned)
+            }
             if !visible.isEmpty {
                 posts = visible; encountered = Set(visible.map(\.stableID))
                 feedMediaOnly = startupMediaOnly
@@ -507,7 +510,13 @@ final class AppStore: ObservableObject {
             if feedMediaOnly != mediaOnly { invalidateFeed(); feedMediaOnly = mediaOnly }
             // Preference edits still apply locally while the provider is cooling
             // down. No network retry or model inference is needed for this rank.
-            if feedSort == "recommended", QueryParser.parse(queryText).included.isEmpty {
+            let parsed = QueryParser.parse(queryText)
+            let banned = exclusions + parsed.excluded + tasteChoice(for: selectedProvider).notInto
+            posts = posts.filter {
+                $0.providerKey == selectedProvider && (!mediaOnly || $0.isImmersiveMedia)
+                    && !RecommendationTagRules.rejects($0, exclusions: banned)
+            }
+            if feedSort == "recommended", parsed.included.isEmpty {
                 posts = feedExclusions.filter(posts, favorites: Array(favorites.values), recommended: true, favoriteIDs: favoriteExclusionIDs)
             }
             lastError = APIError.rateLimited(selectedProvider, deadline).localizedDescription; return
@@ -1864,6 +1873,14 @@ final class AppStore: ObservableObject {
 
     func setExclusions(_ tags: [String]) {
         exclusions = tags; local.snapshot.exclusions.updatedAt = timestamp()
+        let banned = tags + QueryParser.parse(queryText).excluded + tasteChoice(for: selectedProvider).notInto
+        let rejected = posts.filter { RecommendationTagRules.rejects($0, exclusions: banned) }
+        if !rejected.isEmpty {
+            let ids = Set(rejected.map(\.stableID))
+            if let active = players.activeKey, ids.contains(active) { players.pauseAll() }
+            if let active = inlinePlaybackID, ids.contains(active) { inlinePlaybackID = nil }
+            posts.removeAll { ids.contains($0.stableID) }
+        }
         persistLocal(); queueSync()
     }
 

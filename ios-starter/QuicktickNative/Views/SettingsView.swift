@@ -959,6 +959,18 @@ private struct PersistentExclusionEditor: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Keep unwanted tags out of every feed. Tap × to allow a tag again.")
                 .font(.caption).foregroundStyle(AppTheme.secondaryLabel)
+            Toggle("Exclude animal content", isOn: Binding(
+                get: { store.exclusions.map(RecommendationTagRules.canonical).contains(AnimalContentExclusion.key) },
+                set: { enabled in
+                    var tags = store.exclusions.filter {
+                        RecommendationTagRules.canonical($0) != AnimalContentExclusion.key
+                    }
+                    if enabled { tags.append(AnimalContentExclusion.key) }
+                    update(tags)
+                }))
+                .accessibilityIdentifier("persistent-animal-exclusion")
+            Text("Uses available metadata; untagged content may not be detected.")
+                .font(.caption2).foregroundStyle(AppTheme.secondaryLabel)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 8)], spacing: 8) {
                 ForEach(store.exclusions, id: \.self) { tag in
                     HStack(spacing: 6) {
