@@ -223,6 +223,11 @@ final class FeedReliabilityTests: XCTestCase {
         let forbidden = HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: [:])!
         XCTAssertTrue(DownloadResponseValidator.failure(response: forbidden, header: Data())?.contains("403") == true)
     }
+    func testHanimeAccountBrowserModeOptionsRemainStable() {
+        XCTAssertEqual(HanimeAccountBrowserMode.allCases.map(\.rawValue), ["automatic", "mobile", "desktop"])
+        XCTAssertNil(HanimeAccountBrowserMode(rawValue: "unsupported"))
+    }
+
     func testHanimeAccountNavigationRejectsUntrustedOrigins() {
         for raw in ["https://hanime.tv/", "https://www.hanime.tv/", "https://auth.hanime.tv/"] {
             XCTAssertTrue(HanimeAccountNavigationPolicy.permits(URL(string: raw)))

@@ -2795,15 +2795,39 @@ enum HanimeAccountSession {
     }
 }
 
+/// WebKit's supported presentation modes, not a forged user-agent or a
+/// modification of the website's authentication form.
+enum HanimeAccountBrowserMode: String, CaseIterable, Identifiable {
+    case automatic, mobile, desktop
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .automatic: "Automatic"
+        case .mobile: "Mobile website"
+        case .desktop: "Desktop website"
+        }
+    }
+    var contentMode: WKWebpagePreferences.ContentMode {
+        switch self {
+        case .automatic: .recommended
+        case .mobile: .mobile
+        case .desktop: .desktop
+        }
+    }
+}
+
 struct HanimeAccountWebView: UIViewRepresentable {
+    let mode: HanimeAccountBrowserMode
     let onError: @MainActor (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(owner: self) }
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = HanimeAccountSession.dataStore
+        config.defaultWebpagePreferences.preferredContentMode = mode.contentMode
         config.mediaTypesRequiringUserActionForPlayback = .all
         let browser = WKWebView(frame: .zero, configuration: config)
+        browser.scrollView.keyboardDismissMode = .none
         browser.navigationDelegate = context.coordinator
         browser.uiDelegate = context.coordinator
         browser.load(URLRequest(url: URL(string: "https://hanime.tv/")!))
@@ -2828,8 +2852,8 @@ struct HanimeAccountWebView: UIViewRepresentable {
                 return action.request.url?.scheme?.lowercased() == "https" ? .allow : .cancel
             }
             guard HanimeAccountNavigationPolicy.permits(action.request.url) else {
-                if action.navigationType == .linkActivated {
-                    owner.onError("This account panel only opens first-party Hanime pages.")
+                if action.navigationType == .linkActivated || action.navigationType == .formSubmitted {
+                    owner.onError("The website requested a navigation outside the supported Hanime account origins. No credentials were transferred by QuickTick.")
                 }
                 return .cancel
             }
@@ -2841,6 +2865,9 @@ struct HanimeAccountWebView: UIViewRepresentable {
             }
             guard HanimeAccountNavigationPolicy.permits(navigation.response.url),
                   navigation.canShowMIMEType else { return .cancel }
+            if let http = navigation.response as? HTTPURLResponse, http.statusCode >= 400 {
+                owner.onError("The website returned HTTP \(http.statusCode). Check the site's own message.")
+            }
             return .allow
         }
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
@@ -2855,6 +2882,14 @@ struct HanimeAccountWebView: UIViewRepresentable {
             let failure = error as NSError
             if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
             owner.onError("Could not open Hanime's account website. Try again.")
+        }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+            let failure = error as NSError
+            if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
+            owner.onError("The account page stopped loading. Reload the website to try again.")
+        }
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            owner.onError("The browser process stopped. Reload the page before entering your password again.")
         }
     }
 }

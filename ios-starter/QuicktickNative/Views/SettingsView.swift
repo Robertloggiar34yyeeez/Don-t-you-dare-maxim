@@ -979,7 +979,7 @@ private struct HanimeAccountSettings: View {
                 Text(status).font(.caption).foregroundStyle(AppTheme.secondaryLabel)
             }
         }
-        .sheet(isPresented: $showAccount) { HanimeAccountBrowserSheet() }
+        .fullScreenCover(isPresented: $showAccount) { HanimeAccountBrowserSheet() }
         .confirmationDialog("Clear Hanime website session?", isPresented: $confirmClear, titleVisibility: .visible) {
             Button("Clear local session", role: .destructive) {
                 clearing = true
@@ -1000,6 +1000,9 @@ private struct HanimeAccountBrowserSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var error: String?
     @State private var reloadID = UUID()
+    @AppStorage("quicktick-hanime-account-browser-mode") private var savedMode = HanimeAccountBrowserMode.automatic.rawValue
+    private var mode: HanimeAccountBrowserMode { HanimeAccountBrowserMode(rawValue: savedMode) ?? .automatic }
+    private func reload() { error = nil; reloadID = UUID() }
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -1007,14 +1010,36 @@ private struct HanimeAccountBrowserSheet: View {
                     .font(.caption).padding(10)
                 if let error {
                     Text(error).font(.caption).padding(8)
-                    Button("Retry") { self.error = nil; reloadID = UUID() }
-                        .padding(8)
+                    Button("Reload website", action: reload).padding(8)
                 }
-                HanimeAccountWebView(onError: { error = $0 }).id(reloadID)
+                HanimeAccountWebView(mode: mode, onError: { error = $0 }).id(reloadID)
             }
             .navigationTitle("Hanime account")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        ForEach(HanimeAccountBrowserMode.allCases) { choice in
+                            Button {
+                                guard choice != mode else { return }
+                                savedMode = choice.rawValue
+                                reload()
+                            } label: {
+                                Label(choice.title, systemImage: choice == mode ? "checkmark" : "globe")
+                            }
+                        }
+                        Button("Reload website", systemImage: "arrow.clockwise", action: reload)
+                        Link(destination: URL(string: "https://hanime.tv/")!) {
+                            Label("Check login in Safari", systemImage: "safari")
+                        }
+                        Text("Safari has a separate session. Switching website mode reloads the form.")
+                    } label: {
+                        Label("Browser options", systemImage: "ellipsis.circle")
+                    }
+                    .accessibilityIdentifier("hanime-account-browser-options")
+                }
+                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
+            }
         }
     }
 }
