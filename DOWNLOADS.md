@@ -16,6 +16,8 @@ For non-DRM HLS that the provider permits to be stored normally, use `AVAssetDow
 
 For an episode with a valid Hanime page, QuickTick opens an in-app panel for the site's own Download control. A supported first-party MP4, M4V, or MOV download is verified locally before appearing in Downloads. The website handles access and any applicable download permissions; QuickTick does not import protected HLS packages, inspect browser credentials, or promise a file when the site does not offer one.
 
+The account panel and website download panel share an isolated persistent WebKit website data store. Credentials remain under the website's control. The user must still initiate a supported website download; native account-based or automatic downloads are not enabled. Local website session data can be cleared in Settings without affecting existing verified downloads.
+
 ## Offline UI
 
 Downloads must be viewable inside Quicktick in two ways:

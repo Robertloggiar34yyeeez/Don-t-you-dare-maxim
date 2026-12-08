@@ -33,3 +33,7 @@ generated API and the direct v11 catalog both apply the same filters locally.
 
 Neither ZIP is a pre-deployed service. Native playback is still subject to the
 provider's actual network and account access rules.
+
+## Hanime website account session
+
+In QuickTick Settings → Provider access → Hanime account, select Sign in / manage Hanime account. Complete authentication using Hanime's own website. The isolated persistent WebKit data store retains the site's own session if the provider permits it. The existing website download panel uses the same store. No API key, password capture, cookie extraction, native authentication injection, or session sync is implemented. Sign-in success and offline entitlements are not inferred. Clear saved Hanime website session removes the local browser data only; use the website's own logout controls to revoke its session. Third-party top-level sign-in redirects are not supported. Live account login and permitted offline downloads require device testing.

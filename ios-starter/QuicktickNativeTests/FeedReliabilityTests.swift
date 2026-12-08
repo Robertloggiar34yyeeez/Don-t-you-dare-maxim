@@ -223,6 +223,18 @@ final class FeedReliabilityTests: XCTestCase {
         let forbidden = HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: [:])!
         XCTAssertTrue(DownloadResponseValidator.failure(response: forbidden, header: Data())?.contains("403") == true)
     }
+    func testHanimeAccountNavigationRejectsUntrustedOrigins() {
+        for raw in ["https://hanime.tv/", "https://www.hanime.tv/", "https://auth.hanime.tv/"] {
+            XCTAssertTrue(HanimeAccountNavigationPolicy.permits(URL(string: raw)))
+        }
+        for raw in ["http://hanime.tv/", "https://hanime.tv.example.test/",
+                    "https://hanime.tv@evil.example/", "https://evil@hanime.tv/",
+                    "https://hanime.tv:8443/", "https://cdn.hanime.tv/", "file:///tmp/login"] {
+            XCTAssertFalse(HanimeAccountNavigationPolicy.permits(URL(string: raw)))
+        }
+        XCTAssertFalse(HanimeAccountNavigationPolicy.permits(nil))
+    }
+
     func testHanimeDownloadsRequireVideoNotPoster() throws {
         let post = Post(key: "hanime:sample-video", id: "sample-video", provider: "Hanime", type: "video")
         XCTAssertThrowsError(try DownloadSourcePolicy.validate(

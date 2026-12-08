@@ -366,6 +366,7 @@ struct SettingsView: View {
                 TextField("Erome API URL (optional)", text: $eromeAPIURL)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .keyboardType(.URL).modifier(SettingsTextFieldSurface())
+                HanimeAccountSettings()
                 TextField("Hanime API URL (optional)", text: $hanimeAPIURL)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .keyboardType(.URL).modifier(SettingsTextFieldSurface())
@@ -950,6 +951,74 @@ private struct SettingsTextFieldSurface: ViewModifier {
 
 /// The same removable orange capsules used for excluded search tags, except
 /// every edit persists immediately across sources and app upgrades.
+private struct HanimeAccountSettings: View {
+    @State private var showAccount = false
+    @State private var confirmClear = false
+    @State private var clearing = false
+    @State private var status = ""
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Hanime account").font(.subheadline.weight(.semibold))
+            Button {
+                showAccount = true
+            } label: {
+                Label("Sign in / manage Hanime account", systemImage: "person.crop.circle")
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            }
+            .disabled(clearing)
+            .accessibilityIdentifier("hanime-account-sign-in")
+            Text("Sign in on Hanime's own website. Its browser session stays on this device. No API key is needed. Native download permissions are not verified.")
+                .font(.caption).foregroundStyle(AppTheme.secondaryLabel)
+            Button("Clear saved Hanime website session", role: .destructive) {
+                confirmClear = true
+            }
+            .disabled(clearing)
+            .accessibilityIdentifier("hanime-account-clear-session")
+            if clearing { ProgressView() }
+            if !status.isEmpty {
+                Text(status).font(.caption).foregroundStyle(AppTheme.secondaryLabel)
+            }
+        }
+        .sheet(isPresented: $showAccount) { HanimeAccountBrowserSheet() }
+        .confirmationDialog("Clear Hanime website session?", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("Clear local session", role: .destructive) {
+                clearing = true
+                Task {
+                    await HanimeAccountSession.clearLocalWebsiteData()
+                    status = "Local Hanime website data cleared."
+                    clearing = false
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This clears the saved website login and site data on this device. It does not delete your Hanime account or revoke sessions on other devices.")
+        }
+    }
+}
+
+private struct HanimeAccountBrowserSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var error: String?
+    @State private var reloadID = UUID()
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Text("hanime.tv • Sign in using the website's own controls")
+                    .font(.caption).padding(10)
+                if let error {
+                    Text(error).font(.caption).padding(8)
+                    Button("Retry") { self.error = nil; reloadID = UUID() }
+                        .padding(8)
+                }
+                HanimeAccountWebView(onError: { error = $0 }).id(reloadID)
+            }
+            .navigationTitle("Hanime account")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
+        }
+    }
+}
+
 private struct PersistentExclusionEditor: View {
     @EnvironmentObject private var store: AppStore
     @State private var draft = ""
