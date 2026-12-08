@@ -1742,6 +1742,7 @@ private struct HanimeShowsBrowserView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
     @State private var catalog: [Post]
+    @State private var fetchedCatalogIDs: Set<String> = []
     @State private var search = ""
     @State private var page = 1
     @State private var hasMore = true
@@ -1764,7 +1765,9 @@ private struct HanimeShowsBrowserView: View {
     }
 
     private var shows: [ShowGroup] {
-        let groups = Dictionary(grouping: catalog, by: \.hanimeSeriesKey)
+        let blocked = store.exclusions + store.tasteChoice(for: .hanime).notInto
+        let eligible = catalog.filter { !RecommendationTagRules.rejects($0, exclusions: blocked) }
+        let groups = Dictionary(grouping: eligible, by: \.hanimeSeriesKey)
         return groups.map { key, episodes in
             var seen = Set<String>()
             let ordered = episodes.filter { seen.insert($0.stableID).inserted }
@@ -1843,7 +1846,7 @@ private struct HanimeShowsBrowserView: View {
                     if loading { ProgressView("Loading catalog…").frame(maxWidth: .infinity) }
                     if let error { Text(error).font(.caption).foregroundStyle(.secondary) }
                     if hasMore && !loading {
-                        Button("Load more shows") { Task { await loadNext() } }
+                        Button(error == nil ? "Load more shows" : "Retry loading shows") { Task { await loadNext() } }
                             .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     if visible.isEmpty && !loading && error == nil {
@@ -1948,9 +1951,16 @@ private struct HanimeShowsBrowserView: View {
                 query: QueryParser.parse(""), page: page, sort: "recent")
             try Task.checkCancellation()
             var merged = Dictionary(catalog.map { ($0.stableID, $0) }, uniquingKeysWith: { _, new in new })
-            for item in response.items { merged[item.stableID] = item }
+            let items = response.items.filter { $0.providerKey == .hanime }
+            let receivedNewPage = items.contains { !fetchedCatalogIDs.contains($0.stableID) }
+            for item in items {
+                if let previous = merged[item.stableID] {
+                    merged[item.stableID] = item.retainingHanimeArtwork(from: previous)
+                } else { merged[item.stableID] = item }
+                fetchedCatalogIDs.insert(item.stableID)
+            }
             catalog = Array(merged.values)
-            hasMore = (response.hasMore ?? false) && !response.items.isEmpty && page < 100
+            hasMore = (response.hasMore ?? !items.isEmpty) && receivedNewPage && page < 100
             page += 1
         } catch is CancellationError {
         } catch { self.error = error.localizedDescription }

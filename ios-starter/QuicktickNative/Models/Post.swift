@@ -120,10 +120,29 @@ struct Post: Codable, Identifiable, Hashable, Sendable, Equatable {
         guard let candidate, !candidate.isEmpty,
               let url = URL(string: candidate), url.scheme?.lowercased() == "https",
               url.host != nil, url.user == nil, url.password == nil,
-              candidate != episodeCoverURL, candidate != previewUrl,
+              candidate != episodeCoverURL,
               !["mp4", "m4v", "m3u8", "webm", "mov", "gif"].contains(url.pathExtension.lowercased())
         else { return nil }
         return candidate
+    }
+
+    /// Keep explicit artwork metadata when a later listing omits those fields.
+    func retainingHanimeArtwork(from previous: Post) -> Post {
+        guard providerKey == .hanime, previous.providerKey == .hanime,
+              stableID == previous.stableID else { return self }
+        var result = self
+        if let oldID = previous.seriesID, let newID = seriesID, !oldID.isEmpty,
+           !newID.isEmpty, oldID != newID { return self }
+        if result.seriesID?.isEmpty != false { result.seriesID = previous.seriesID }
+        if result.seriesTitle?.isEmpty != false { result.seriesTitle = previous.seriesTitle }
+        if result.hanimeTitleArtwork(result.seriesPosterURL) == nil {
+            result.seriesPosterURL = previous.hanimeTitleArtwork(previous.seriesPosterURL)
+        }
+        if result.hanimeTitleArtwork(result.episodePosterURL) == nil {
+            result.episodePosterURL = previous.hanimeTitleArtwork(previous.episodePosterURL)
+        }
+        if result.episodeCoverURL?.isEmpty != false { result.episodeCoverURL = previous.episodeCoverURL }
+        return result
     }
 
     static func hanimeShowPoster(in episodes: [Post]) -> String {

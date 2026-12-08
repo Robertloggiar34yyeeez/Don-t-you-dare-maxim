@@ -533,6 +533,36 @@ final class FeedReliabilityTests: XCTestCase {
         XCTAssertFalse(RecommendationTagRules.rejects(unrelated, exclusions: ["furry"]))
     }
 
+    func testAnimalExclusionIsLocalAndIndependentOfFurry() {
+        let animal = Post(key: "redgifs:animal", id: "animal", provider: "RedGIFs",
+                          tags: ["wildlife", "wolf"], type: "video")
+        let unrelated = Post(key: "rule34:scene", id: "scene", provider: "rule34",
+                             tags: ["landscape"], type: "image")
+        XCTAssertTrue(RecommendationTagRules.rejects(animal, exclusions: [AnimalContentExclusion.key]))
+        XCTAssertFalse(RecommendationTagRules.rejects(animal, exclusions: ["furry"]))
+        XCTAssertFalse(RecommendationTagRules.rejects(unrelated, exclusions: [AnimalContentExclusion.key]))
+        XCTAssertFalse(RecommendationTagRules.queryExclusions([AnimalContentExclusion.key]).contains(AnimalContentExclusion.key))
+    }
+
+    func testHanimeExplicitPosterCanAlsoBePreviewAndSurvivesSparsePage() {
+        let poster = "https://example.test/title.jpg"
+        var original = Post(key: "hanime:sample-1", id: "sample-1", provider: "Hanime",
+                            previewUrl: poster, type: "video")
+        original.seriesID = "sample"
+        original.seriesTitle = "Sample"
+        original.seriesPosterURL = poster
+        original.episodeCoverURL = "https://example.test/still.jpg"
+        XCTAssertEqual(Post.hanimeShowPoster(in: [original]), poster)
+        let sparse = Post(key: original.key, id: original.id, provider: "Hanime", type: "video")
+        let retained = sparse.retainingHanimeArtwork(from: original)
+        XCTAssertEqual(retained.seriesID, "sample")
+        XCTAssertEqual(retained.seriesTitle, "Sample")
+        XCTAssertEqual(Post.hanimeShowPoster(in: [retained]), poster)
+        var wrong = original
+        wrong.seriesPosterURL = original.episodeCoverURL
+        XCTAssertEqual(Post.hanimeShowPoster(in: [wrong]), "")
+    }
+
     func testSizingMatrixForPhoneTabletAndSplitWindows() {
         for available in [CGSize(width: 358,height: 750),CGSize(width: 810,height: 1080),CGSize(width: 1180,height: 720),CGSize(width: 480,height: 1024)] {
             for native in [CGSize(width: 240,height: 426),CGSize(width: 1920,height: 1080),CGSize(width: 3000,height: 5000),CGSize(width: 320,height: 320)] {

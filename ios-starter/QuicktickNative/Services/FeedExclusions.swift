@@ -41,6 +41,19 @@ enum FurryTagAliases {
     }
 }
 
+/// A local-only umbrella exclusion for explicitly tagged animal content.
+enum AnimalContentExclusion {
+    static let key = "animal_content"
+    static let tags: Set<String> = ["animal", "animals", "wildlife", "pet", "pets",
+        "bird", "fish", "insect", "reptile", "mammal", "bestiality", "zoophilia"]
+    static func matches(_ post: Post) -> Bool {
+        let terms = Set((post.tags + [post.category].compactMap { $0 })
+            .map(RecommendationTagRules.canonical))
+        return !terms.isDisjoint(with: tags) || !terms.isDisjoint(with: FurryTagAliases.artSpecies)
+            || FurryTagAliases.matches(post)
+    }
+}
+
 /// Match exclusions locally without fuzzy-blocking unrelated provider content.
 enum RecommendationTagRules {
     static func canonical(_ raw: String) -> String {
@@ -59,12 +72,14 @@ enum RecommendationTagRules {
     }
     static func queryExclusions(_ values: [String]) -> [String] {
         var tokens = Set(values.map(canonical))
+        tokens.remove(AnimalContentExclusion.key)
         if tokens.contains("furry") { tokens.formUnion(["anthro", "anthropomorphic"]) }
         return tokens.sorted()
     }
     static func rejects(_ post: Post, exclusions: [String]) -> Bool {
         guard !exclusions.isEmpty else { return false }
         let blocked = Set(exclusions.map(canonical))
+        if blocked.contains(AnimalContentExclusion.key), AnimalContentExclusion.matches(post) { return true }
         if blocked.contains("furry"), FurryTagAliases.matches(post) { return true }
         if post.providerKey == .redgifs, exclusions.contains(where: { raw in
             guard let id = NativeProviderAPI.redgifsNicheID(raw) else { return false }
