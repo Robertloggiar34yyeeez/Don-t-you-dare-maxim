@@ -2774,6 +2774,126 @@ enum HanimeWebsiteDownloadPolicy {
     }
 }
 
+/// First-party website login only. No cookie or credential extraction, no
+/// transfer of website session data to native networking or cloud sync.
+enum HanimeAccountNavigationPolicy {
+    static func permits(_ url: URL?) -> Bool {
+        guard let url, url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil, url.port == nil,
+              let host = url.host?.lowercased() else { return false }
+        return ["hanime.tv", "www.hanime.tv", "auth.hanime.tv"].contains(host)
+    }
+}
+
+@MainActor
+enum HanimeAccountSession {
+    private static let identifier = UUID(uuidString: "BFAF9AC9-90CE-4A9A-8501-F4E3709255C0")!
+    static let dataStore = WKWebsiteDataStore(forIdentifier: identifier)
+    static func clearLocalWebsiteData() async {
+        await dataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                                   modifiedSince: .distantPast)
+    }
+}
+
+/// WebKit's supported presentation modes, not a forged user-agent or a
+/// modification of the website's authentication form.
+enum HanimeAccountBrowserMode: String, CaseIterable, Identifiable {
+    case automatic, mobile, desktop
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .automatic: "Automatic"
+        case .mobile: "Mobile website"
+        case .desktop: "Desktop website"
+        }
+    }
+    var contentMode: WKWebpagePreferences.ContentMode {
+        switch self {
+        case .automatic: .recommended
+        case .mobile: .mobile
+        case .desktop: .desktop
+        }
+    }
+}
+
+struct HanimeAccountWebView: UIViewRepresentable {
+    let mode: HanimeAccountBrowserMode
+    let onError: @MainActor (String) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(owner: self) }
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = HanimeAccountSession.dataStore
+        config.defaultWebpagePreferences.preferredContentMode = mode.contentMode
+        config.mediaTypesRequiringUserActionForPlayback = .all
+        let browser = WKWebView(frame: .zero, configuration: config)
+        browser.scrollView.keyboardDismissMode = .none
+        browser.navigationDelegate = context.coordinator
+        browser.uiDelegate = context.coordinator
+        browser.load(URLRequest(url: URL(string: "https://hanime.tv/")!))
+        return browser
+    }
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.owner = self
+    }
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
+        uiView.stopLoading()
+    }
+
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        var owner: HanimeAccountWebView
+        init(owner: HanimeAccountWebView) { self.owner = owner }
+
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+            if action.shouldPerformDownload { return .cancel }
+            if action.targetFrame?.isMainFrame == false {
+                return action.request.url?.scheme?.lowercased() == "https" ? .allow : .cancel
+            }
+            guard HanimeAccountNavigationPolicy.permits(action.request.url) else {
+                if action.navigationType == .linkActivated || action.navigationType == .formSubmitted {
+                    owner.onError("The website requested a navigation outside the supported Hanime account origins. No credentials were transferred by QuickTick.")
+                }
+                return .cancel
+            }
+            return .allow
+        }
+        func webView(_ webView: WKWebView, decidePolicyFor navigation: WKNavigationResponse) async -> WKNavigationResponsePolicy {
+            if !navigation.isForMainFrame {
+                return navigation.response.url?.scheme?.lowercased() == "https" ? .allow : .cancel
+            }
+            guard HanimeAccountNavigationPolicy.permits(navigation.response.url),
+                  navigation.canShowMIMEType else { return .cancel }
+            if let http = navigation.response as? HTTPURLResponse, http.statusCode >= 400 {
+                owner.onError("The website returned HTTP \(http.statusCode). Check the site's own message.")
+            }
+            return .allow
+        }
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if navigationAction.targetFrame == nil, navigationAction.navigationType == .linkActivated,
+               HanimeAccountNavigationPolicy.permits(navigationAction.request.url) {
+                webView.load(navigationAction.request)
+            }
+            return nil
+        }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+            let failure = error as NSError
+            if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
+            owner.onError("Could not open Hanime's account website. Try again.")
+        }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+            let failure = error as NSError
+            if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
+            owner.onError("The account page stopped loading. Reload the website to try again.")
+        }
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            owner.onError("The browser process stopped. Reload the page before entering your password again.")
+        }
+    }
+}
+
 struct HanimeDownloadWebView: UIViewRepresentable {
     let url: URL
     let onStart: @MainActor () -> Void
@@ -2784,7 +2904,9 @@ struct HanimeDownloadWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
+        // Reuse only the site's own first-party browser session. Download
+        // eligibility, validation and the user's website action are unchanged.
+        config.websiteDataStore = HanimeAccountSession.dataStore
         config.mediaTypesRequiringUserActionForPlayback = .all
         let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = context.coordinator

@@ -33,3 +33,15 @@ generated API and the direct v11 catalog both apply the same filters locally.
 
 Neither ZIP is a pre-deployed service. Native playback is still subject to the
 provider's actual network and account access rules.
+
+## Hanime website account session
+
+In QuickTick Settings → Provider access → Hanime account, select Sign in / manage Hanime account. Complete authentication using Hanime's own website. The isolated persistent WebKit data store retains the site's own session if the provider permits it. The existing website download panel uses the same store. No API key, password capture, cookie extraction, native authentication injection, or session sync is implemented. Sign-in success and offline entitlements are not inferred. Clear saved Hanime website session removes the local browser data only; use the website's own logout controls to revoke its session. Third-party top-level sign-in redirects are not supported. Live account login and permitted offline downloads require device testing.
+
+### Troubleshooting website sign-in (build 46)
+
+If the website reports a password-length error despite a correctly entered password, use the account panel's Browser options menu to try Desktop website or Mobile website. Changing mode reloads the page and retains the isolated website data store. Type the password again using the website's own form, without AutoFill for the first comparison. Reload or clear local website data if stale site state is suspected. Check the same sign-in in Safari if necessary; Safari uses a separate session and does not link the QuickTick account. No script reads or changes password fields, and website-side authentication rules are unchanged. The reported login issue has not been reproduced with a real account; these changes provide compatibility options and clearer navigation diagnostics, not a verified fix.
+
+### Build 47 follow-up
+
+New account-browser preferences default to Desktop website. Existing preferences are preserved; use the visible switch-mode button to reload in the alternate mode. Authentication remains entirely within the provider's own form. The actual password-validation issue still requires a real-device comparison. Shows now tries explicit portrait episode and series poster candidates in order, rejects decoded landscape/square frames, and displays a placeholder rather than a general preview if no suitable artwork is available. Real provider artwork has not been verified; landscape or square official artwork may also be excluded by this conservative policy.

@@ -223,6 +223,23 @@ final class FeedReliabilityTests: XCTestCase {
         let forbidden = HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: [:])!
         XCTAssertTrue(DownloadResponseValidator.failure(response: forbidden, header: Data())?.contains("403") == true)
     }
+    func testHanimeAccountBrowserModeOptionsRemainStable() {
+        XCTAssertEqual(HanimeAccountBrowserMode.allCases.map(\.rawValue), ["automatic", "mobile", "desktop"])
+        XCTAssertNil(HanimeAccountBrowserMode(rawValue: "unsupported"))
+    }
+
+    func testHanimeAccountNavigationRejectsUntrustedOrigins() {
+        for raw in ["https://hanime.tv/", "https://www.hanime.tv/", "https://auth.hanime.tv/"] {
+            XCTAssertTrue(HanimeAccountNavigationPolicy.permits(URL(string: raw)))
+        }
+        for raw in ["http://hanime.tv/", "https://hanime.tv.example.test/",
+                    "https://hanime.tv@evil.example/", "https://evil@hanime.tv/",
+                    "https://hanime.tv:8443/", "https://cdn.hanime.tv/", "file:///tmp/login"] {
+            XCTAssertFalse(HanimeAccountNavigationPolicy.permits(URL(string: raw)))
+        }
+        XCTAssertFalse(HanimeAccountNavigationPolicy.permits(nil))
+    }
+
     func testHanimeDownloadsRequireVideoNotPoster() throws {
         let post = Post(key: "hanime:sample-video", id: "sample-video", provider: "Hanime", type: "video")
         XCTAssertThrowsError(try DownloadSourcePolicy.validate(
@@ -561,6 +578,32 @@ final class FeedReliabilityTests: XCTestCase {
         var wrong = original
         wrong.seriesPosterURL = original.episodeCoverURL
         XCTAssertEqual(Post.hanimeShowPoster(in: [wrong]), "")
+    }
+
+    func testHanimePosterCandidatesPreferEpisodeThenSeriesAndRejectKnownStills() {
+        var episode = Post(key: "hanime:sample-1", id: "sample-1", provider: "Hanime",
+                           thumbUrl: "https://example.test/thumbnail.jpg", type: "video")
+        let poster = "https://example.test/episode-poster.jpg"
+        let series = "https://example.test/series-poster.jpg"
+        let still = "https://example.test/still.jpg"
+        episode.episodePosterURL = poster
+        episode.seriesPosterURL = series
+        episode.episodeCoverURL = still
+        XCTAssertEqual(episode.hanimeEpisodeArtworkCandidates(showPosters: [series, still]), [poster, series])
+        episode.episodePosterURL = still
+        XCTAssertEqual(episode.hanimeEpisodeArtworkCandidates(showPosters: [series]), [series])
+        episode.seriesPosterURL = nil
+        XCTAssertTrue(episode.hanimeEpisodeArtworkCandidates(showPosters: []).isEmpty)
+        var second = Post(key: "hanime:sample-2", id: "sample-2", provider: "Hanime", type: "video")
+        second.seriesPosterURL = still
+        XCTAssertTrue(Post.hanimeShowArtworkCandidates(in: [episode, second]).isEmpty)
+    }
+
+    func testHanimePortraitArtworkRejectsLandscapeAndSquareFrames() {
+        XCTAssertTrue(Post.isHanimePortraitArtwork(width: 400, height: 600))
+        XCTAssertFalse(Post.isHanimePortraitArtwork(width: 1920, height: 1080))
+        XCTAssertFalse(Post.isHanimePortraitArtwork(width: 500, height: 500))
+        XCTAssertFalse(Post.isHanimePortraitArtwork(width: 0, height: 500))
     }
 
     func testSizingMatrixForPhoneTabletAndSplitWindows() {
