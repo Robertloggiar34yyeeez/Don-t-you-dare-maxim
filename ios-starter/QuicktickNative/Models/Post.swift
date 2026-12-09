@@ -111,9 +111,20 @@ struct Post: Codable, Identifiable, Hashable, Sendable, Equatable {
     /// Title posters and video stills are separate fields in the Hanime catalog.
     /// Never fall back to a general-purpose thumbnail or playback media.
     func hanimeEpisodeArtwork(showPoster: String) -> String {
-        hanimeTitleArtwork(episodePosterURL)
-            ?? hanimeTitleArtwork(seriesPosterURL)
-            ?? hanimeTitleArtwork(showPoster) ?? ""
+        hanimeEpisodeArtworkCandidates(showPosters: [showPoster]).first ?? ""
+    }
+
+    /// Keep a distinct series fallback when an episode poster fails decoding.
+    func hanimeEpisodeArtworkCandidates(showPosters: [String]) -> [String] {
+        var seen = Set<String>()
+        return ([episodePosterURL, seriesPosterURL] + showPosters.map { Optional($0) })
+            .compactMap { hanimeTitleArtwork($0) }
+            .filter { seen.insert($0).inserted }
+    }
+
+    /// Shows uses portrait artwork only; a landscape frame is not a title cover.
+    static func isHanimePortraitArtwork(width: Int, height: Int) -> Bool {
+        width > 0 && height > width
     }
 
     private func hanimeTitleArtwork(_ candidate: String?) -> String? {
@@ -135,23 +146,30 @@ struct Post: Codable, Identifiable, Hashable, Sendable, Equatable {
            !newID.isEmpty, oldID != newID { return self }
         if result.seriesID?.isEmpty != false { result.seriesID = previous.seriesID }
         if result.seriesTitle?.isEmpty != false { result.seriesTitle = previous.seriesTitle }
+        if result.episodeCoverURL?.isEmpty != false { result.episodeCoverURL = previous.episodeCoverURL }
         if result.hanimeTitleArtwork(result.seriesPosterURL) == nil {
             result.seriesPosterURL = previous.hanimeTitleArtwork(previous.seriesPosterURL)
         }
         if result.hanimeTitleArtwork(result.episodePosterURL) == nil {
             result.episodePosterURL = previous.hanimeTitleArtwork(previous.episodePosterURL)
         }
-        if result.episodeCoverURL?.isEmpty != false { result.episodeCoverURL = previous.episodeCoverURL }
         return result
     }
 
     static func hanimeShowPoster(in episodes: [Post]) -> String {
-        for episode in episodes {
-            if let poster = episode.hanimeTitleArtwork(episode.seriesPosterURL) { return poster }
+        hanimeShowArtworkCandidates(in: episodes).first ?? ""
+    }
+
+    static func hanimeShowArtworkCandidates(in episodes: [Post]) -> [String] {
+        let stills = Set(episodes.compactMap(\.episodeCoverURL))
+        var candidates = episodes.compactMap { $0.hanimeTitleArtwork($0.seriesPosterURL) }
+        if let first = episodes.first(where: { $0.hanimeEpisodeNumber == 1 })
+            ?? episodes.first(where: { $0.hanimeEpisodeNumber == nil }),
+           let poster = first.hanimeTitleArtwork(first.episodePosterURL) {
+            candidates.append(poster)
         }
-        guard let first = episodes.first(where: { $0.hanimeEpisodeNumber == 1 })
-                ?? episodes.first(where: { $0.hanimeEpisodeNumber == nil }) else { return "" }
-        return first.hanimeTitleArtwork(first.episodePosterURL) ?? ""
+        var seen = Set<String>()
+        return candidates.filter { !stills.contains($0) && seen.insert($0).inserted }
     }
     var nativeSize: CGSize? { guard let width, let height, width > 0, height > 0 else { return nil }; return CGSize(width: width, height: height) }
 

@@ -1760,7 +1760,7 @@ private struct HanimeShowsBrowserView: View {
         let id: String
         let title: String
         let episodes: [Post]
-        var cover: String { Post.hanimeShowPoster(in: episodes) }
+        var covers: [String] { Post.hanimeShowArtworkCandidates(in: episodes) }
         var recent: Double { episodes.map { $0.createdAt ?? 0 }.max() ?? 0 }
     }
 
@@ -1800,7 +1800,7 @@ private struct HanimeShowsBrowserView: View {
                     if search.isEmpty, let featured = shows.first {
                         NavigationLink { detail(featured) } label: {
                             VStack(alignment: .leading, spacing: 10) {
-                                artwork(featured.cover, height: min(420, layout.contentWidth * 0.95))
+                                artwork(featured.covers, height: min(420, layout.contentWidth * 0.95))
                                 Text(featured.title).font(.title2.bold()).lineLimit(2)
                                 Text("\(featured.episodes.count) episodes available").font(.subheadline).foregroundStyle(.secondary)
                                 Label("View episodes", systemImage: "play.rectangle")
@@ -1817,7 +1817,7 @@ private struct HanimeShowsBrowserView: View {
                                 ForEach(continuing.prefix(12)) { show in
                                     NavigationLink { detail(show) } label: {
                                         VStack(alignment: .leading) {
-                                            artwork(show.cover, height: 250)
+                                            artwork(show.covers, height: 250)
                                             Text(show.title).font(.caption).lineLimit(1)
                                         }.frame(width: 166)
                                     }.buttonStyle(.plain)
@@ -1830,7 +1830,7 @@ private struct HanimeShowsBrowserView: View {
                         ForEach(visible) { show in
                             NavigationLink { detail(show) } label: {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    artwork(show.cover, height: layout.cardWidth * 1.5)
+                                    artwork(show.covers, height: layout.cardWidth * 1.5)
                                     Text(show.title).font(.subheadline.weight(.semibold))
                                         .lineLimit(2, reservesSpace: true)
                                         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -1871,30 +1871,16 @@ private struct HanimeShowsBrowserView: View {
         }
     }
 
-    private func artwork(_ url: String, height: CGFloat) -> some View {
-        // An overlay takes the base view's bounds rather than proposing the
-        // image's intrinsic width to the surrounding grid or episode row.
-        RoundedRectangle(cornerRadius: 12).fill(AppTheme.elevatedSurface)
+    private func artwork(_ urls: [String], height: CGFloat) -> some View {
+        HanimePortraitArtwork(urls: urls, pixels: min(900, max(256, Int(height * 2))))
             .frame(height: height)
-            .overlay {
-                GeometryReader { geometry in
-                    if !url.isEmpty {
-                        CachedMediaImage(url: url, pixels: 900, fill: false)
-                            .frame(width: geometry.size.width, height: geometry.size.height)
-                            .clipped()
-                    } else {
-                        Image(systemName: "film").foregroundStyle(.secondary)
-                            .frame(width: geometry.size.width, height: geometry.size.height)
-                    }
-                }
-            }
-            .clipped().clipShape(RoundedRectangle(cornerRadius: 12))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
     private func detail(_ show: ShowGroup) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                artwork(show.cover, height: 420)
+                artwork(show.covers, height: 420)
                 Text(show.title).font(.largeTitle.bold())
                 Text("\(show.episodes.count) episodes available").foregroundStyle(.secondary)
                 if let episode = show.episodes.first(where: { (store.resumePosition($0.stableID) ?? 0) > 5 }) ?? show.episodes.first {
@@ -1909,8 +1895,8 @@ private struct HanimeShowsBrowserView: View {
                     HStack(spacing: 8) {
                         Button { play(episode, in: show) } label: {
                             HStack(spacing: 10) {
-                            artwork(episode.hanimeEpisodeArtwork(showPoster: show.cover), height: 90)
-                                .frame(width: 60)
+                            artwork(episode.hanimeEpisodeArtworkCandidates(showPosters: show.covers), height: 108)
+                                .frame(width: 72)
                                 .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 5) {
                                 let number = episode.id.split(separator: "-").last.flatMap { Int($0) }
@@ -1978,6 +1964,46 @@ struct ShowsGridLayout {
         let count = min(4, max(1, Int((contentWidth + 12) / 160)))
         columns = count
         cardWidth = max(1, (contentWidth - CGFloat(count - 1) * 12) / CGFloat(count))
+    }
+}
+
+/// Uses only explicit title-artwork candidates and rejects landscape stills
+/// after decoding. No general feed thumbnail or video preview fallback.
+private struct HanimePortraitArtwork: View {
+    let urls: [String]
+    let pixels: Int
+    @State private var decoded: DecodedMediaImage?
+    @State private var loadedCandidates: [String] = []
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 12).fill(AppTheme.elevatedSurface)
+            .overlay {
+                GeometryReader { geometry in
+                    Group {
+                        if loadedCandidates == urls, let decoded {
+                            Image(decorative: decoded.image, scale: 1)
+                                .resizable().scaledToFit()
+                        } else {
+                            Image(systemName: "film").foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    .clipped()
+                }
+            }
+            .task(id: urls) {
+                decoded = nil
+                loadedCandidates = urls
+                for url in urls {
+                    guard !Task.isCancelled else { return }
+                    guard let image = try? await MediaImagePipeline.shared.image(raw: url, pixels: pixels),
+                          Post.isHanimePortraitArtwork(width: image.image.width, height: image.image.height)
+                    else { continue }
+                    guard !Task.isCancelled else { return }
+                    decoded = image
+                    return
+                }
+            }
     }
 }
 

@@ -580,6 +580,32 @@ final class FeedReliabilityTests: XCTestCase {
         XCTAssertEqual(Post.hanimeShowPoster(in: [wrong]), "")
     }
 
+    func testHanimePosterCandidatesPreferEpisodeThenSeriesAndRejectKnownStills() {
+        var episode = Post(key: "hanime:sample-1", id: "sample-1", provider: "Hanime",
+                           thumbUrl: "https://example.test/thumbnail.jpg", type: "video")
+        let poster = "https://example.test/episode-poster.jpg"
+        let series = "https://example.test/series-poster.jpg"
+        let still = "https://example.test/still.jpg"
+        episode.episodePosterURL = poster
+        episode.seriesPosterURL = series
+        episode.episodeCoverURL = still
+        XCTAssertEqual(episode.hanimeEpisodeArtworkCandidates(showPosters: [series, still]), [poster, series])
+        episode.episodePosterURL = still
+        XCTAssertEqual(episode.hanimeEpisodeArtworkCandidates(showPosters: [series]), [series])
+        episode.seriesPosterURL = nil
+        XCTAssertTrue(episode.hanimeEpisodeArtworkCandidates(showPosters: []).isEmpty)
+        var second = Post(key: "hanime:sample-2", id: "sample-2", provider: "Hanime", type: "video")
+        second.seriesPosterURL = still
+        XCTAssertTrue(Post.hanimeShowArtworkCandidates(in: [episode, second]).isEmpty)
+    }
+
+    func testHanimePortraitArtworkRejectsLandscapeAndSquareFrames() {
+        XCTAssertTrue(Post.isHanimePortraitArtwork(width: 400, height: 600))
+        XCTAssertFalse(Post.isHanimePortraitArtwork(width: 1920, height: 1080))
+        XCTAssertFalse(Post.isHanimePortraitArtwork(width: 500, height: 500))
+        XCTAssertFalse(Post.isHanimePortraitArtwork(width: 0, height: 500))
+    }
+
     func testSizingMatrixForPhoneTabletAndSplitWindows() {
         for available in [CGSize(width: 358,height: 750),CGSize(width: 810,height: 1080),CGSize(width: 1180,height: 720),CGSize(width: 480,height: 1024)] {
             for native in [CGSize(width: 240,height: 426),CGSize(width: 1920,height: 1080),CGSize(width: 3000,height: 5000),CGSize(width: 320,height: 320)] {

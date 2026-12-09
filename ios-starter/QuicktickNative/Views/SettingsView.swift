@@ -1000,14 +1000,32 @@ private struct HanimeAccountBrowserSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var error: String?
     @State private var reloadID = UUID()
-    @AppStorage("quicktick-hanime-account-browser-mode") private var savedMode = HanimeAccountBrowserMode.automatic.rawValue
-    private var mode: HanimeAccountBrowserMode { HanimeAccountBrowserMode(rawValue: savedMode) ?? .automatic }
+    @AppStorage("quicktick-hanime-account-browser-mode") private var savedMode = HanimeAccountBrowserMode.desktop.rawValue
+    private var mode: HanimeAccountBrowserMode { HanimeAccountBrowserMode(rawValue: savedMode) ?? .desktop }
+    private func switchMode(_ choice: HanimeAccountBrowserMode) {
+        guard choice != mode else { return }
+        savedMode = choice.rawValue
+        reload()
+    }
     private func reload() { error = nil; reloadID = UUID() }
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Text("hanime.tv • Sign in using the website's own controls")
-                    .font(.caption).padding(10)
+                VStack(spacing: 5) {
+                    Text("hanime.tv • Sign in using the website's own controls")
+                        .font(.caption)
+                    HStack {
+                        Text(mode.title).font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button(mode == .desktop ? "Try mobile website" : "Try desktop website") {
+                            switchMode(mode == .desktop ? .mobile : .desktop)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .accessibilityIdentifier("hanime-account-switch-mode")
+                    }
+                    Text("Password length error? Switch website mode and type the password again. The form will reload.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }.padding(10)
                 if let error {
                     Text(error).font(.caption).padding(8)
                     Button("Reload website", action: reload).padding(8)
@@ -1021,9 +1039,7 @@ private struct HanimeAccountBrowserSheet: View {
                     Menu {
                         ForEach(HanimeAccountBrowserMode.allCases) { choice in
                             Button {
-                                guard choice != mode else { return }
-                                savedMode = choice.rawValue
-                                reload()
+                                switchMode(choice)
                             } label: {
                                 Label(choice.title, systemImage: choice == mode ? "checkmark" : "globe")
                             }
