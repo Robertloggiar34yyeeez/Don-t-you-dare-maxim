@@ -168,7 +168,6 @@ struct Post: Codable, Identifiable, Hashable, Sendable, Equatable {
            let poster = first.hanimeTitleArtwork(first.episodePosterURL) {
             candidates.append(poster)
         }
-        candidates.append(contentsOf: episodes.compactMap { $0.hanimeTitleArtwork($0.episodePosterURL) })
         var seen = Set<String>()
         return candidates.filter { !stills.contains($0) && seen.insert($0).inserted }
     }
