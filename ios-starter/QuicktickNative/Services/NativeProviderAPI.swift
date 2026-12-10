@@ -2566,9 +2566,13 @@ extension NativeProviderAPI {
             let fallbackPath = creator == nil ? "/api/v1/posts" : path
             let retryParameters: [URLQueryItem] = [.init(name: "o", value: "0")]
             do {
+                let fallbackEndpoint = try url(origin + fallbackPath, retryParameters)
+                // Never repeat an identical request that just returned 404.
+                if fallbackEndpoint == endpoint {
+                    throw APIError.providerStatus(provider, 404)
+                }
                 data = try await self.data(session: session,
-                    url: url(origin + fallbackPath, retryParameters), provider: provider,
-                    headers: archiveAcceptHeaders)
+                    url: fallbackEndpoint, provider: provider, headers: archiveAcceptHeaders)
             } catch APIError.providerStatus(_, 404) where creator == nil {
                 do {
                     data = try await self.data(session: session,
@@ -2600,9 +2604,12 @@ extension NativeProviderAPI {
             usedFallback = true
         }
         let localTerms = usedFallback && creator == nil ? terms : []
+        // Reuse the formatter for all rows on this page, rather than constructing one per post.
+        let dateFormatter = ISO8601DateFormatter()
         let visible = raw.flatMap {
             archiveItems($0, provider: provider, immersive: immersive,
-                         videosOnly: videoTerms != nil, locallyMatching: localTerms)
+                         videosOnly: videoTerms != nil, locallyMatching: localTerms,
+                         dateFormatter: dateFormatter)
         }
         // Pagination is measured in provider posts, not filtered attachments.
         // Never wrap a typed search to its first page.
@@ -2654,7 +2661,8 @@ extension NativeProviderAPI {
     }
 
     static func archiveItems(_ row: [String: Any], provider: Provider, immersive: Bool = false,
-                             videosOnly: Bool = false, locallyMatching: [String] = []) -> [Post] {
+                             videosOnly: Bool = false, locallyMatching: [String] = [],
+                             dateFormatter: ISO8601DateFormatter = ISO8601DateFormatter()) -> [Post] {
         guard provider == .kemono || provider == .coomer else { return [] }
         let service = text(row["service"]).lowercased(), user = text(row["user"])
         let id = text(row["id"]), title = text(row["title"])
@@ -2684,8 +2692,10 @@ extension NativeProviderAPI {
         let prefix = origin(provider).absoluteString
         let pageURL = "\(prefix)/\(service)/user/\(user)/post/\(id)"
         let published = text(row["published"])
-        let timestamp = ISO8601DateFormatter().date(from: published)?.timeIntervalSince1970
+        let timestamp = dateFormatter.date(from: published)?.timeIntervalSince1970
         var seen = Set<String>()
+        var summarySeen = Set<String>()
+        var summaries: [PostAttachmentSummary] = []
         var result: [Post] = []
         func mediaKind(_ ext: String) -> String? {
             switch ext.lowercased() {
@@ -2700,8 +2710,17 @@ extension NativeProviderAPI {
         // attachment index in the stable key across Home and Immersive.
         for (index, file) in attachments.prefix(256).enumerated() {
             let name = text(file["name"]), path = text(file["path"])
-            guard let media = archiveMediaURL(path: path, provider: provider),
-                  let kind = mediaKind(media.pathExtension) ?? mediaKind((name as NSString).pathExtension),
+            guard let media = archiveMediaURL(path: path, provider: provider) else { continue }
+            let recognizedKind = mediaKind(media.pathExtension) ?? mediaKind((name as NSString).pathExtension)
+            let attachmentID = "\(provider.rawValue):\(service):\(user):\(id):\(index)"
+            if !immersive && !videosOnly && recognizedKind != "image",
+               summarySeen.insert(media.absoluteString).inserted {
+                let filename = name.isEmpty ? media.lastPathComponent : (name as NSString).lastPathComponent
+                let ext = (filename as NSString).pathExtension.lowercased()
+                let label = recognizedKind ?? (ext.isEmpty ? "file" : String(ext.prefix(12)))
+                summaries.append(PostAttachmentSummary(id: attachmentID, name: String(filename.prefix(240)), kind: label))
+            }
+            guard let kind = recognizedKind,
                   !videosOnly || kind == "video",
                   !immersive || kind == "video" || kind == "gif" else { continue }
             let thumbnail = kind == "image"
@@ -2733,7 +2752,7 @@ extension NativeProviderAPI {
         // Keep separate limits so earlier images cannot hide later media.
         var imageCount = 0
         var otherCount = 0
-        return result.filter { post in
+        var limited = result.filter { post in
             if post.type == "image" {
                 imageCount += 1
                 return imageCount <= 12
@@ -2741,6 +2760,13 @@ extension NativeProviderAPI {
             otherCount += 1
             return otherCount <= 48
         }
+        // Attach metadata to one existing card, preferring the image cover.
+        // Do not create playable posts for unknown file formats.
+        if let index = limited.firstIndex(where: { $0.type == "image" }) ?? limited.indices.first {
+            let siblings = summaries.filter { $0.id != limited[index].stableID }
+            if !siblings.isEmpty { limited[index].attachmentSummaries = siblings }
+        }
+        return limited
     }
 
     static func archiveMediaURL(path: String, provider: Provider, thumbnail: Bool = false) -> URL? {
