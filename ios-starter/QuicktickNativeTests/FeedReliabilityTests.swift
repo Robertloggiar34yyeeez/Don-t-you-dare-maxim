@@ -630,6 +630,33 @@ final class FeedReliabilityTests: XCTestCase {
         }
     }
 
+    func testMixedPostAttachmentMetadataKeepsOpaqueFilesOutOfPlayableFeed() throws {
+        let row: [String: Any] = [
+            "service": "fanbox", "user": "42", "id": "sample",
+            "file": ["name": "cover.jpg", "path": "/ab/cover.jpg"],
+            "attachments": [
+                ["name": "recording.mp3", "path": "/ab/recording.mp3"],
+                ["name": "recording.mp3", "path": "/ab/recording.mp3"],
+                ["name": "notes.pdf", "path": "/ab/notes.pdf"],
+                ["name": "bundle.zip", "path": "/ab/bundle.zip"],
+                ["name": "invalid.zip", "path": "https://example.invalid/invalid.zip"]
+            ]
+        ]
+        for provider in [Provider.coomer, .kemono] {
+            let items = NativeProviderAPI.archiveItems(row, provider: provider)
+            XCTAssertEqual(items.map(\.type), ["image", "audio"])
+            let cover = try XCTUnwrap(items.first)
+            let metadata = try XCTUnwrap(cover.attachmentSummaries)
+            XCTAssertEqual(metadata.map(\.name), ["recording.mp3", "notes.pdf", "bundle.zip"])
+            XCTAssertEqual(metadata.map(\.kind), ["audio", "pdf", "zip"])
+            XCTAssertEqual(metadata.first?.id, items.last?.stableID)
+            XCTAssertNil(items.last?.attachmentSummaries)
+            let decoded = try JSONDecoder().decode(Post.self, from: JSONEncoder().encode(cover))
+            XCTAssertEqual(decoded.attachmentSummaries, metadata)
+            XCTAssertTrue(NativeProviderAPI.archiveItems(row, provider: provider, immersive: true).isEmpty)
+        }
+    }
+
     func testPornhubWebsiteAccountRejectsOtherOrigins() {
         XCTAssertTrue(PornhubAccountNavigationPolicy.permits(URL(string: "https://www.pornhub.com/")))
         XCTAssertFalse(PornhubAccountNavigationPolicy.permits(URL(string: "https://www.pornhub.com.example.test/")))

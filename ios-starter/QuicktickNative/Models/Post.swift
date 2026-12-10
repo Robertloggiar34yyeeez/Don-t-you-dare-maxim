@@ -17,6 +17,13 @@ enum TopicDisplayIdentity {
     }
 }
 
+/// Metadata only: opaque attachments are opened through the original post.
+struct PostAttachmentSummary: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let kind: String
+}
+
 struct Post: Codable, Identifiable, Hashable, Sendable, Equatable {
     let key: String
     let id: String
@@ -29,6 +36,7 @@ struct Post: Codable, Identifiable, Hashable, Sendable, Equatable {
     var pageUrl: String = ""
     var type: String = ""
     var embedUrl: String? = nil
+    var attachmentSummaries: [PostAttachmentSummary]? = nil
 
     var isImmersiveMedia: Bool {
         ["video", "gif"].contains(type.lowercased()) ||
@@ -182,7 +190,7 @@ struct Post: Codable, Identifiable, Hashable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case key, id, provider, score, tags, mediaUrl, previewUrl, thumbUrl, pageUrl, type, embedUrl, width, height, caption, creator, category, createdAt
-        case seriesID, seriesTitle, seriesPosterURL, episodePosterURL, episodeCoverURL
+        case seriesID, seriesTitle, seriesPosterURL, episodePosterURL, episodeCoverURL, attachmentSummaries
     }
 
     init(key: String, id: String, provider: String, score: Double = 0, tags: [String] = [], mediaUrl: String = "", previewUrl: String = "", thumbUrl: String = "", pageUrl: String = "", type: String = "", embedUrl: String? = nil) {
@@ -204,6 +212,7 @@ struct Post: Codable, Identifiable, Hashable, Sendable, Equatable {
         pageUrl = try c.decodeIfPresent(String.self, forKey: .pageUrl) ?? ""
         type = try c.decodeIfPresent(String.self, forKey: .type) ?? ""
         embedUrl = try c.decodeIfPresent(String.self, forKey: .embedUrl)
+        attachmentSummaries = try? c.decode([PostAttachmentSummary].self, forKey: .attachmentSummaries)
         width = try? c.decode(Double.self, forKey: .width); height = try? c.decode(Double.self, forKey: .height)
         caption = try? c.decode(String.self, forKey: .caption); creator = try? c.decode(String.self, forKey: .creator); category = try? c.decode(String.self, forKey: .category); createdAt = try? c.decode(Double.self, forKey: .createdAt)
         seriesID = try? c.decode(String.self, forKey: .seriesID)

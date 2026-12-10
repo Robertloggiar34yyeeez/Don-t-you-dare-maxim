@@ -51,6 +51,49 @@ enum HomePaginationPolicy {
     }
 }
 
+private struct HomeAttachmentDisclosure: View {
+    let attachments: [PostAttachmentSummary]
+    let original: URL
+    let reveal: (String) -> Bool
+    @State private var expanded = false
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(attachments) { attachment in
+                    Button {
+                        if !reveal(attachment.id) { openURL(original) }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: attachment.kind == "audio" ? "music.note" : "doc")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(attachment.name).lineLimit(2)
+                                Text(attachment.kind.uppercased()).font(.caption).foregroundStyle(AppTheme.secondaryLabel)
+                            }
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                Link("Open original post", destination: original)
+                    .font(.caption)
+            }
+            .padding(.top, 8)
+        } label: {
+            Label("Attachments (\(attachments.count))", systemImage: "paperclip")
+                .font(.subheadline.weight(.semibold))
+        }
+        .padding(12)
+        .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 12)
+        .accessibilityIdentifier("post-attachment-disclosure")
+    }
+}
+
 private struct HomeFullImagePresentation: Identifiable {
     let id: String
     let url: String
@@ -352,15 +395,26 @@ struct HomeFeedView: View {
                     ContentUnavailableView("No posts yet", systemImage: "rectangle.stack", description: Text("Choose another source or adjust your search."))
                 }
                 ForEach(store.posts, id: \.stableID) { post in
-                    PostCardView(post: post, available: CGSize(width: max(1, min(AppTheme.feedWidth, viewport.size.width) - cardInset * 2), height: viewport.size.height),
-                                 onOpenFullImage: {
-                        // Keep the cover alive even when a sort/refresh swaps
-                        // out the post's LazyVStack card during presentation.
-                        presentedFullImage = HomeFullImagePresentation(
-                            id: post.stableID,
-                            url: post.mediaUrl.isEmpty ? post.cardPreviewURL : post.mediaUrl,
-                            previewURL: post.cardPreviewURL)
-                    })
+                    VStack(alignment: .leading, spacing: 8) {
+                        PostCardView(post: post, available: CGSize(width: max(1, min(AppTheme.feedWidth, viewport.size.width) - cardInset * 2), height: viewport.size.height),
+                                     onOpenFullImage: {
+                            // Keep the cover alive even when a sort/refresh swaps
+                            // out the post's LazyVStack card during presentation.
+                            presentedFullImage = HomeFullImagePresentation(
+                                id: post.stableID,
+                                url: post.mediaUrl.isEmpty ? post.cardPreviewURL : post.mediaUrl,
+                                previewURL: post.cardPreviewURL)
+                        })
+                        if let attachments = post.attachmentSummaries, !attachments.isEmpty,
+                           NativeProviderAPI.archivePostRoute(post) != nil,
+                           let original = URL(string: post.pageUrl) {
+                            HomeAttachmentDisclosure(attachments: attachments, original: original) { id in
+                                guard store.posts.contains(where: { $0.stableID == id }) else { return false }
+                                proxy.scrollTo(id, anchor: .center)
+                                return true
+                            }
+                        }
+                    }
                         .padding(.horizontal, cardInset)
                         .frame(maxWidth: .infinity)
                         .id(post.stableID)

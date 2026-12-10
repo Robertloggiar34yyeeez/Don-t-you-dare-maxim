@@ -624,7 +624,12 @@ actor QuicktickAPIClient {
             // Archive APIs and attachment normalization can be slow. Keep a
             // short window for instant tab returns and intermittent outages.
             archivePages[key] = (result, .now.addingTimeInterval(120))
-            if archivePages.count > 40 { archivePages = archivePages.filter { $0.value.expiry > .now } }
+            if archivePages.count > 40 {
+                // A burst of fresh queries must not grow the cache without bound.
+                // Keep the newest entries, including the short transient-failure fallback.
+                let newest = archivePages.sorted { $0.value.expiry > $1.value.expiry }.prefix(40)
+                archivePages = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
+            }
             return result
         } catch {
             if let saved = archivePages[key], saved.expiry > .now.addingTimeInterval(-20 * 60) {
