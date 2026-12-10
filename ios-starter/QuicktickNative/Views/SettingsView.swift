@@ -356,6 +356,7 @@ struct SettingsView: View {
                     .modifier(SettingsTextFieldSurface())
                     .accessibilityIdentifier("rule34-key-input").accessibilityLabel("Rule34 API key")
                 Toggle("Remember Rule34 credentials", isOn: $remember)
+                PornhubWebsiteAccountSettings()
                 TextField("Pornhub username", text: $username).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .modifier(SettingsTextFieldSurface())
                     .accessibilityIdentifier("pornhub-user-input").accessibilityLabel("Pornhub username")
@@ -951,6 +952,59 @@ private struct SettingsTextFieldSurface: ViewModifier {
 
 /// The same removable orange capsules used for excluded search tags, except
 /// every edit persists immediately across sources and app upgrades.
+private struct PornhubWebsiteAccountSettings: View {
+    @State private var showAccount = false
+    @State private var confirmClear = false
+    @State private var clearing = false
+    @State private var status = ""
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Pornhub website account").font(.subheadline.weight(.semibold))
+            Button("Sign in / manage website account", systemImage: "person.crop.circle") { showAccount = true }
+                .disabled(clearing).accessibilityIdentifier("pornhub-account-sign-in")
+            Text("The provider's website manages sign-in. Its local browser session is separate from native playback access.")
+                .font(.caption).foregroundStyle(AppTheme.secondaryLabel)
+            Button("Clear saved Pornhub website session", role: .destructive) { confirmClear = true }
+                .disabled(clearing)
+            if clearing { ProgressView() }
+            if !status.isEmpty { Text(status).font(.caption) }
+        }
+        .fullScreenCover(isPresented: $showAccount) { PornhubWebsiteAccountSheet() }
+        .confirmationDialog("Clear local website session?", isPresented: $confirmClear) {
+            Button("Clear local session", role: .destructive) {
+                clearing = true
+                Task {
+                    await PornhubAccountSession.clearLocalWebsiteData()
+                    status = "Local website data cleared."
+                    clearing = false
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+}
+
+private struct PornhubWebsiteAccountSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var error: String?
+    @State private var reloadID = UUID()
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Text("pornhub.com • Website sign-in").font(.caption).padding(10)
+                if let error {
+                    Text(error).font(.caption).padding(8)
+                    Button("Reload website") { self.error = nil; reloadID = UUID() }
+                }
+                HanimeAccountWebView(provider: .pornhub, mode: .automatic, onError: { error = $0 }).id(reloadID)
+            }
+            .navigationTitle("Website account")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
+        }
+    }
+}
+
 private struct HanimeAccountSettings: View {
     @State private var showAccount = false
     @State private var confirmClear = false
@@ -1023,7 +1077,7 @@ private struct HanimeAccountBrowserSheet: View {
                         .font(.caption.weight(.semibold))
                         .accessibilityIdentifier("hanime-account-switch-mode")
                     }
-                    Text("Password length error? Switch website mode and type the password again. The form will reload.")
+                    Text("If the website rejects a correctly entered password, compare sign-in in Safari. A website validation error has not been resolved by QuickTick.")
                         .font(.caption2).foregroundStyle(.secondary)
                 }.padding(10)
                 if let error {

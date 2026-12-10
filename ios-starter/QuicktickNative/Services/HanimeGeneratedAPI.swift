@@ -51,9 +51,12 @@ enum HanimeGeneratedAPI {
     static func listingURL(base: URL, query: ParsedQuery, page: Int, sort: String) throws -> URL {
         guard (1...1000).contains(page) else { throw APIError.invalidResponse }
         var parts = URLComponents(url: base.appendingPathComponent("v1/posts"), resolvingAgainstBaseURL: false)!
-        parts.queryItems = [.init(name: "q", value: query.included.joined(separator: " ")),
+        func keyword(_ term: String) -> String {
+            term.lowercased().hasPrefix("category:") ? String(term.dropFirst("category:".count)) : term
+        }
+        parts.queryItems = [.init(name: "q", value: query.included.map(keyword).joined(separator: " ")),
                             .init(name: "include", value: ""),
-                            .init(name: "exclude", value: query.excluded.joined(separator: ",")),
+                            .init(name: "exclude", value: query.excluded.map(keyword).joined(separator: ",")),
                             .init(name: "page", value: String(page)),
                             .init(name: "sort", value: sort == "recent" ? "recent" : (sort == "popular" ? "popular" : "recommended"))]
         guard let address = parts.url else { throw APIError.invalidResponse }
@@ -64,7 +67,7 @@ enum HanimeGeneratedAPI {
                       immersive: Bool) async throws -> PostPage {
         let bytes = try await fetch(session: session, url: listingURL(base: base, query: query, page: page, sort: sort))
         let response = try JSONDecoder().decode(PostPage.self, from: bytes)
-        return NativeProviderAPI.page(response.items.filter { $0.providerKey == .hanime },
+        return NativeProviderAPI.page(response.items.filter { NativeProviderAPI.hanimeMatches($0, query: query) },
                                       hasMore: response.hasMore ?? false, query: query, immersive: immersive)
     }
 

@@ -753,10 +753,11 @@ struct HomeFeedView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 12) {
                         ForEach(themeSuggestions) { theme in
-                            let selected = QueryParser.parse(store.queryText).included.contains(theme.term)
+                            let token = store.selectedProvider == .hanime ? NativeProviderAPI.hanimeCategoryToken(theme.term) : theme.term
+                            let selected = QueryParser.parse(store.queryText).included.contains(token)
                             Button {
                                 let current = QueryParser.parse(store.queryText)
-                                store.commitSuggestedTopic(selected ? nil : theme.term,
+                                store.commitSuggestedTopic(selected ? nil : token,
                                                            excluded: current.excluded)
                                 Task { await store.refresh() }
                             } label: {
@@ -1378,7 +1379,8 @@ private struct HanimeTopicsBrowserView: View {
                             store.commitSearch(query: filters.encodedQuery(QueryParser.formatted(ParsedQuery(
                                 included: keywords, excluded: current.excluded))), sort: store.feedSort)
                         } else {
-                            let query = provider == .rule34 ? term.replacingOccurrences(of: " ", with: "_") : term
+                            let query = provider == .rule34 ? term.replacingOccurrences(of: " ", with: "_")
+                                : provider == .hanime ? NativeProviderAPI.hanimeCategoryToken(term) : term
                             store.commitSuggestedTopic(query, excluded: current.excluded)
                         }
                         dismiss()
@@ -1872,7 +1874,7 @@ private struct HanimeShowsBrowserView: View {
     }
 
     private func artwork(_ urls: [String], height: CGFloat) -> some View {
-        HanimePortraitArtwork(urls: urls, pixels: min(900, max(256, Int(height * 2))))
+        HanimeTitleArtwork(urls: urls, pixels: min(900, max(256, Int(height * 2))))
             .frame(height: height)
             .clipShape(RoundedRectangle(cornerRadius: 12))
     }
@@ -1967,9 +1969,9 @@ struct ShowsGridLayout {
     }
 }
 
-/// Uses only explicit title-artwork candidates and rejects landscape stills
-/// after decoding. No general feed thumbnail or video preview fallback.
-private struct HanimePortraitArtwork: View {
+/// Uses only explicit title-artwork candidates, regardless of aspect ratio.
+/// No general feed thumbnail or video preview fallback.
+private struct HanimeTitleArtwork: View {
     let urls: [String]
     let pixels: Int
     @State private var decoded: DecodedMediaImage?
@@ -1997,7 +1999,7 @@ private struct HanimePortraitArtwork: View {
                 for url in urls {
                     guard !Task.isCancelled else { return }
                     guard let image = try? await MediaImagePipeline.shared.image(raw: url, pixels: pixels),
-                          Post.isHanimePortraitArtwork(width: image.image.width, height: image.image.height)
+                          Post.isHanimeTitleArtworkSize(width: image.image.width, height: image.image.height)
                     else { continue }
                     guard !Task.isCancelled else { return }
                     decoded = image

@@ -122,9 +122,9 @@ struct Post: Codable, Identifiable, Hashable, Sendable, Equatable {
             .filter { seen.insert($0).inserted }
     }
 
-    /// Shows uses portrait artwork only; a landscape frame is not a title cover.
-    static func isHanimePortraitArtwork(width: Int, height: Int) -> Bool {
-        width > 0 && height > width
+    /// Provider-designated artwork can be portrait, square or landscape.
+    static func isHanimeTitleArtworkSize(width: Int, height: Int) -> Bool {
+        width > 0 && height > 0
     }
 
     private func hanimeTitleArtwork(_ candidate: String?) -> String? {
@@ -168,6 +168,7 @@ struct Post: Codable, Identifiable, Hashable, Sendable, Equatable {
            let poster = first.hanimeTitleArtwork(first.episodePosterURL) {
             candidates.append(poster)
         }
+        candidates.append(contentsOf: episodes.compactMap { $0.hanimeTitleArtwork($0.episodePosterURL) })
         var seen = Set<String>()
         return candidates.filter { !stills.contains($0) && seen.insert($0).inserted }
     }

@@ -45,9 +45,12 @@ enum EromeGeneratedAPI {
         }
         let bytes = try await fetch(session: session, url: base.appendingPathComponent("v1/albums").appendingPathComponent(id))
         let albums = try JSONDecoder().decode(PostPage.self, from: bytes)
-        guard let candidate = albums.items.first(where: { $0.type == "video" }) ?? albums.items.first,
+        let items = albums.items.filter { $0.providerKey == .erome }
+        let candidate = items.first(where: { $0.stableID == post.stableID || $0.id == post.id })
+            ?? (post.id == id ? items.first(where: { $0.type.lowercased() == post.type.lowercased() }) : nil)
+        guard let candidate, candidate.type.lowercased() == post.type.lowercased(),
               NativeProviderAPI.mediaURL(candidate.mediaUrl, provider: .erome) != nil else {
-            throw APIError.server("Erome has no accessible media in this album.")
+            throw APIError.server("The requested Erome attachment is unavailable. No different media item was substituted.")
         }
         return ResolvedMedia(mediaUrl: candidate.mediaUrl, type: candidate.type)
     }

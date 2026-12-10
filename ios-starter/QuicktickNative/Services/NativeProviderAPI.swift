@@ -916,7 +916,8 @@ enum NativeProviderAPI {
                       !["mp4", "m3u8", "webm", "mov"].contains(image.pathExtension.lowercased()) else { return nil }
                 return raw
             }
-            let poster = artwork(row["poster_url"])
+            let poster = artwork(row["poster_url"]) ?? artwork(row["poster"])
+                ?? artwork(row["episode_poster_url"])
             let episodeCover = artwork(row["cover_url"])
             let safeThumb = poster ?? episodeCover ?? artwork(row["thumbnail"]) ?? ""
             let stream = hanimeCatalogStream(row)
@@ -932,7 +933,8 @@ enum NativeProviderAPI {
             let seriesTitle = text(series["title"] ?? series["name"] ?? row["franchise_title"] ?? row["series_title"])
             post.seriesID = seriesID.isEmpty ? nil : seriesID
             post.seriesTitle = seriesTitle.isEmpty ? nil : seriesTitle
-            post.seriesPosterURL = artwork(series["poster_url"] ?? row["franchise_poster_url"] ?? row["series_poster_url"])
+            post.seriesPosterURL = artwork(series["poster_url"]) ?? artwork(series["poster"])
+                ?? artwork(row["franchise_poster_url"]) ?? artwork(row["series_poster_url"])
             post.creator = text((row["brand"] as? [String: Any])?["name"] ?? row["brand"])
             post.createdAt = number(row["released_at_unix"] ?? row["created_at_unix"])
             return post
@@ -945,19 +947,27 @@ enum NativeProviderAPI {
         return unique
     }
 
+    static func hanimeCategoryToken(_ raw: String) -> String {
+        raw.hasPrefix("category:") ? raw : "category:" + raw
+    }
+    static func hanimeMatches(_ post: Post, query: ParsedQuery) -> Bool {
+        guard post.providerKey == .hanime else { return false }
+        func matches(_ term: String) -> Bool {
+            if term.lowercased().hasPrefix("category:") {
+                let key = DirectorySearch.normalized(String(term.dropFirst("category:".count)))
+                return !key.isEmpty && (post.tags + [post.category].compactMap { $0 })
+                    .contains { DirectorySearch.normalized($0) == key }
+            }
+            return containsKeyword(term, in: post)
+        }
+        return query.included.allSatisfy(matches) && !query.excluded.contains(where: matches)
+            && !RecommendationTagRules.rejects(post, exclusions: query.excluded)
+    }
+
     static func hanimePage(_ posts: [Post], query: ParsedQuery, page: Int,
                            sort: String, immersive: Bool) throws -> PostPage {
         guard (1...1000).contains(page) else { throw APIError.invalidResponse }
-        let contains: (String, Post) -> Bool = { term, post in
-            let needle = term.lowercased().replacingOccurrences(of: "_", with: " ")
-            let haystack = ([post.caption ?? "", post.creator ?? ""] + post.tags)
-                .joined(separator: " ").lowercased().replacingOccurrences(of: "_", with: " ")
-            return haystack.contains(needle)
-        }
-        let matched = posts.filter { post in
-            query.included.allSatisfy { contains($0, post) } &&
-            !query.excluded.contains { contains($0, post) }
-        }
+        let matched = posts.filter { hanimeMatches($0, query: query) }
         let ordered = matched.sorted {
             let left = sort == "recent" ? ($0.createdAt ?? 0) : $0.score
             let right = sort == "recent" ? ($1.createdAt ?? 0) : $1.score
@@ -1845,7 +1855,7 @@ extension NativeProviderAPI {
                     }
                 }
             }
-            throw APIError.server("Pornhub has no available public stream. The post may have been removed or be unavailable in your region.")
+            throw APIError.server("Pornhub has no available public stream. The post may have been removed, require sign-in, or be unavailable in your region. Website account access is separate from native playback.")
         }
     }
     static func quality(_ value: String) -> Int { Int(value.filter(\.isNumber)) ?? 0 }
@@ -2110,10 +2120,13 @@ enum EromePublicCatalog {
         var result: [Post] = []
         let videos = NativeProviderAPI.matches(html, #"<video\b[^>]*>[\s\S]*?</video>"#, group: 0)
         for video in videos {
-            let source = NativeProviderAPI.matches(video, #"<source\b[^>]*>"#, group: 0).first
-            let raw = source.flatMap { attribute($0, "src") } ?? attribute(video, "src")
-            guard let raw, let media = mediaURL(raw), media.host?.hasPrefix("v") == true,
-                  ["mp4", "m4v", "mov"].contains(media.pathExtension.lowercased()) else { continue }
+            let sources = NativeProviderAPI.matches(video, #"<source\b[^>]*>"#, group: 0)
+            let declared = [attribute(video, "src")].compactMap { $0 }
+                + sources.compactMap { attribute($0, "src") }
+            guard let media = declared.compactMap(mediaURL).first(where: {
+                $0.host?.hasPrefix("v") == true &&
+                    ["mp4", "m4v", "mov"].contains($0.pathExtension.lowercased())
+            }) else { continue }
             let poster = attribute(video, "poster") ??
                 NativeProviderAPI.matches(decode(video), #"["']poster["']\s*:\s*["']([^"']+)["']"#).first
             let preview = poster.flatMap(mediaURL)?.absoluteString ?? thumbnail
@@ -2319,7 +2332,7 @@ enum SpankBangPublicCatalog {
     private static func markup(session: URLSession, url: URL) async throws -> String {
         do {
             let data = try await NativeProviderAPI.data(session: session, url: url, provider: .spankbang,
-                                                        headers: headers, maxBytes: 4 * 1024 * 1024)
+                                                        headers: headers, maxBytes: 4 * 1024 * 1024, timeout: 10)
             return String(decoding: data, as: UTF8.self)
         } catch APIError.providerStatus(.spankbang, let status) where [401, 403, 451].contains(status) {
             throw APIError.server("SpankBang blocked native access (HTTP \(status)). Check access on the original site; QuickTick does not bypass verification or regional restrictions.")
@@ -2716,9 +2729,18 @@ extension NativeProviderAPI {
             }
             guard seen.insert(media.absoluteString).inserted else { continue }
             result.append(post)
-            if result.count >= 12 { break }
         }
-        return result
+        // Keep separate limits so earlier images cannot hide later media.
+        var imageCount = 0
+        var otherCount = 0
+        return result.filter { post in
+            if post.type == "image" {
+                imageCount += 1
+                return imageCount <= 12
+            }
+            otherCount += 1
+            return otherCount <= 48
+        }
     }
 
     static func archiveMediaURL(path: String, provider: Provider, thumbnail: Bool = false) -> URL? {
@@ -2816,21 +2838,42 @@ enum HanimeAccountBrowserMode: String, CaseIterable, Identifiable {
     }
 }
 
+@MainActor
+enum PornhubAccountSession {
+    private static let identifier = UUID(uuidString: "C32C8210-2B93-46C9-B624-1F0660CD2D93")!
+    static let dataStore = WKWebsiteDataStore(forIdentifier: identifier)
+    static func clearLocalWebsiteData() async {
+        await dataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                                   modifiedSince: .distantPast)
+    }
+}
+
+enum PornhubAccountNavigationPolicy {
+    static func permits(_ url: URL?) -> Bool {
+        guard let url, url.scheme?.lowercased() == "https", url.user == nil,
+              url.password == nil, url.port == nil,
+              let host = url.host?.lowercased() else { return false }
+        return ["pornhub.com", "www.pornhub.com"].contains(host)
+    }
+}
+
 struct HanimeAccountWebView: UIViewRepresentable {
+    var provider: Provider = .hanime
     let mode: HanimeAccountBrowserMode
     let onError: @MainActor (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(owner: self) }
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = HanimeAccountSession.dataStore
+        config.websiteDataStore = provider == .pornhub ? PornhubAccountSession.dataStore : HanimeAccountSession.dataStore
         config.defaultWebpagePreferences.preferredContentMode = mode.contentMode
         config.mediaTypesRequiringUserActionForPlayback = .all
         let browser = WKWebView(frame: .zero, configuration: config)
         browser.scrollView.keyboardDismissMode = .none
         browser.navigationDelegate = context.coordinator
         browser.uiDelegate = context.coordinator
-        browser.load(URLRequest(url: URL(string: "https://hanime.tv/")!))
+        let site = provider == .pornhub ? "https://www.pornhub.com/" : "https://hanime.tv/"
+        browser.load(URLRequest(url: URL(string: site)!))
         return browser
     }
     func updateUIView(_ uiView: WKWebView, context: Context) {
@@ -2845,15 +2888,18 @@ struct HanimeAccountWebView: UIViewRepresentable {
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var owner: HanimeAccountWebView
         init(owner: HanimeAccountWebView) { self.owner = owner }
+        private func permits(_ url: URL?) -> Bool {
+            owner.provider == .pornhub ? PornhubAccountNavigationPolicy.permits(url) : HanimeAccountNavigationPolicy.permits(url)
+        }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
             if action.shouldPerformDownload { return .cancel }
             if action.targetFrame?.isMainFrame == false {
                 return action.request.url?.scheme?.lowercased() == "https" ? .allow : .cancel
             }
-            guard HanimeAccountNavigationPolicy.permits(action.request.url) else {
+            guard permits(action.request.url) else {
                 if action.navigationType == .linkActivated || action.navigationType == .formSubmitted {
-                    owner.onError("The website requested a navigation outside the supported Hanime account origins. No credentials were transferred by QuickTick.")
+                    owner.onError("The website requested a navigation outside the supported account origins. No credentials were transferred by QuickTick.")
                 }
                 return .cancel
             }
@@ -2863,7 +2909,7 @@ struct HanimeAccountWebView: UIViewRepresentable {
             if !navigation.isForMainFrame {
                 return navigation.response.url?.scheme?.lowercased() == "https" ? .allow : .cancel
             }
-            guard HanimeAccountNavigationPolicy.permits(navigation.response.url),
+            guard permits(navigation.response.url),
                   navigation.canShowMIMEType else { return .cancel }
             if let http = navigation.response as? HTTPURLResponse, http.statusCode >= 400 {
                 owner.onError("The website returned HTTP \(http.statusCode). Check the site's own message.")
@@ -2873,7 +2919,7 @@ struct HanimeAccountWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                      for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
             if navigationAction.targetFrame == nil, navigationAction.navigationType == .linkActivated,
-               HanimeAccountNavigationPolicy.permits(navigationAction.request.url) {
+               permits(navigationAction.request.url) {
                 webView.load(navigationAction.request)
             }
             return nil
@@ -2881,7 +2927,7 @@ struct HanimeAccountWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
             let failure = error as NSError
             if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
-            owner.onError("Could not open Hanime's account website. Try again.")
+            owner.onError("Could not open the account website. Try again.")
         }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
             let failure = error as NSError
