@@ -189,6 +189,8 @@ actor QuicktickAPIClient {
     private var havenPageTasks: [String: Task<PostPage, Error>] = [:]
     private var nhentaiPages: [String: (page: PostPage, expiry: Date)] = [:]
     private var nhentaiPageTasks: [String: Task<PostPage, Error>] = [:]
+    private var spankBangPages: [String: (page: PostPage, expiry: Date)] = [:]
+    private var spankBangTasks: [String: Task<PostPage, Error>] = [:]
     private var eromePages: [String: (page: PostPage, expiry: Date)] = [:]
     private var eromePageTasks: [String: Task<PostPage, Error>] = [:]
     private var hanimeCatalogSnapshot: (posts: [Post], expiry: Date)?
@@ -261,7 +263,7 @@ actor QuicktickAPIClient {
         case .coomer, .kemono:
             return try await cachedArchivePosts(provider: provider, query: query, page: page, immersive: immersive)
         case .eporner: return try await NativeProviderAPI.eporner(session: session, query: query, page: page, sort: sort, immersive: immersive)
-        case .spankbang: return try await SpankBangPublicCatalog.posts(session: session, query: query, page: page, immersive: immersive)
+        case .spankbang: return try await cachedSpankBangPosts(query: query, page: page, immersive: immersive)
         case .erome:
             if let base = EromeGeneratedAPI.configuredURL {
                 return try await EromeGeneratedAPI.posts(session: session, base: base,
@@ -378,6 +380,40 @@ actor QuicktickAPIClient {
 
     func mangaPages(bookID: String) async throws -> [URL] {
         try await NativeProviderAPI.nhentaiPages(session: session, bookID: bookID)
+    }
+
+    private func cachedSpankBangPosts(query: ParsedQuery, page: Int, immersive: Bool) async throws -> PostPage {
+        let key = "\(page)|\(immersive)|\(QueryParser.formatted(query))"
+        if let saved = spankBangPages[key], saved.expiry > .now { return saved.page }
+        if let pending = spankBangTasks[key] { return try await pending.value }
+        let clientSession = session
+        let request = Task<PostPage, Error> {
+            try await SpankBangPublicCatalog.posts(session: clientSession, query: query, page: page, immersive: immersive)
+        }
+        spankBangTasks[key] = request
+        defer { spankBangTasks[key] = nil }
+        do {
+            let result = try await request.value
+            try Task.checkCancellation()
+            if !result.items.isEmpty {
+                spankBangPages[key] = (result, .now.addingTimeInterval(60))
+                if spankBangPages.count > 16,
+                   let oldest = spankBangPages.min(by: { $0.value.expiry < $1.value.expiry })?.key {
+                    spankBangPages.removeValue(forKey: oldest)
+                }
+            }
+            return result
+        } catch {
+            let transient: Bool
+            if let failure = error as? APIError, case .providerStatus(_, let status) = failure {
+                transient = (500...599).contains(status)
+            } else if let network = error as? URLError {
+                transient = [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost].contains(network.code)
+            } else { transient = false }
+            if !Task.isCancelled, transient, let saved = spankBangPages[key],
+               saved.expiry > .now.addingTimeInterval(-5 * 60) { return saved.page }
+            throw error
+        }
     }
 
     private func cachedEromePosts(query: ParsedQuery, page: Int, sort: String,

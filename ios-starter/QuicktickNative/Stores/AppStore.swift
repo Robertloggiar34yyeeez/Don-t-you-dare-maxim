@@ -710,8 +710,10 @@ final class AppStore: ObservableObject {
                 requestedPage += 1
                 nextPage = requestedPage; hasMore = (page.hasMore ?? !page.items.isEmpty) || acquisition?.focused == true
                 var incoming = page.items.filter { post in
-                    encountered.insert(post.stableID).inserted && (!mediaOnly || post.isImmersiveMedia)
+                    post.providerKey == provider && encountered.insert(post.stableID).inserted && (!mediaOnly || post.isImmersiveMedia)
                         && !RecommendationTagRules.rejects(post, exclusions: Array(banned))
+                        && (provider != .redgifs || parsed.included.isEmpty || explicitRedgifsNiche != nil
+                            || parsed.included.allSatisfy { NativeProviderAPI.containsKeyword($0, in: post) })
                 }
                 if personalized, provider == .hhaven, havenSafeCatalog.count < 48 {
                     havenSafeCatalog.append(contentsOf: incoming.prefix(48 - havenSafeCatalog.count))
@@ -952,9 +954,11 @@ final class AppStore: ObservableObject {
             guard generation == token, !Task.isCancelled else { return }
             nextPage = requestedPage + 1; hasMore = (page.hasMore ?? !page.items.isEmpty) || acquisition?.focused == true
             let banned = Set((exclusions + parsed.excluded + tasteChoice(for: provider).notInto).map(RecommendationTagRules.canonical))
-            var candidates = page.items.filter {
-                encountered.insert($0.stableID).inserted && (!feedMediaOnly || $0.isImmersiveMedia)
-                    && !RecommendationTagRules.rejects($0, exclusions: Array(banned))
+            var candidates = page.items.filter { post in
+                post.providerKey == provider && encountered.insert(post.stableID).inserted && (!feedMediaOnly || post.isImmersiveMedia)
+                    && !RecommendationTagRules.rejects(post, exclusions: Array(banned))
+                    && (provider != .redgifs || parsed.included.isEmpty || explicitRedgifsNiche != nil
+                        || parsed.included.allSatisfy { NativeProviderAPI.containsKeyword($0, in: post) })
             }
             let visibleBeforeNovelty = candidates
             if candidateContext != nil { candidates = await recommendations.unseenRecommendations(candidates) }

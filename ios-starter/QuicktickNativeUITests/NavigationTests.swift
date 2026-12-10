@@ -504,7 +504,16 @@ final class NavigationTests: XCTestCase {
                                  "A 5:1 comic should show a bounded preview in Home")
         full.tap()
         let close = app.buttons["Close full image"]
-        XCTAssertTrue(close.waitForExistence(timeout: 15))
+        let closeAppeared = close.waitForExistence(timeout: 15)
+        if !closeAppeared {
+            let details = XCTAttachment(string: app.debugDescription)
+            details.name = "Full comic presentation failure hierarchy"
+            details.lifetime = .keepAlways; add(details)
+            let screenshot = XCTAttachment(screenshot: app.screenshot())
+            screenshot.name = "Full comic presentation failure"
+            screenshot.lifetime = .keepAlways; add(screenshot)
+        }
+        XCTAssertTrue(closeAppeared)
         let screenshot = XCTAttachment(screenshot: app.screenshot()); screenshot.name = "Full comic with close control"; screenshot.lifetime = .keepAlways; add(screenshot)
         close.tap()
         XCTAssertTrue(app.staticTexts["home-title"].waitForExistence(timeout: 5))

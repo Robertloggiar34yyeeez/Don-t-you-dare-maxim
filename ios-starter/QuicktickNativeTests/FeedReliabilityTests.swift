@@ -599,11 +599,42 @@ final class FeedReliabilityTests: XCTestCase {
         XCTAssertTrue(Post.hanimeShowArtworkCandidates(in: [episode, second]).isEmpty)
     }
 
-    func testHanimePortraitArtworkRejectsLandscapeAndSquareFrames() {
-        XCTAssertTrue(Post.isHanimePortraitArtwork(width: 400, height: 600))
-        XCTAssertFalse(Post.isHanimePortraitArtwork(width: 1920, height: 1080))
-        XCTAssertFalse(Post.isHanimePortraitArtwork(width: 500, height: 500))
-        XCTAssertFalse(Post.isHanimePortraitArtwork(width: 0, height: 500))
+    func testHanimeTitleArtworkAcceptsExplicitArtworkInAnyAspectRatio() {
+        XCTAssertTrue(Post.isHanimeTitleArtworkSize(width: 400, height: 600))
+        XCTAssertTrue(Post.isHanimeTitleArtworkSize(width: 1920, height: 1080))
+        XCTAssertTrue(Post.isHanimeTitleArtworkSize(width: 500, height: 500))
+        XCTAssertFalse(Post.isHanimeTitleArtworkSize(width: 0, height: 500))
+    }
+
+    func testHanimeCategoryRequiresExactMetadataNotTitleSubstring() throws {
+        var tagged = Post(key: "hanime:a", id: "a", provider: "Hanime", tags: ["Science Fiction"], type: "video")
+        tagged.caption = "Example"
+        var title = Post(key: "hanime:b", id: "b", provider: "Hanime", tags: ["Fantasy"], type: "video")
+        title.caption = "Science Fiction"
+        let query = QueryParser.parse("category:science-fiction")
+        let page = try NativeProviderAPI.hanimePage([title, tagged], query: query, page: 1, sort: "recent", immersive: false)
+        XCTAssertEqual(page.items.map(\.id), ["a"])
+        XCTAssertTrue(NativeProviderAPI.hanimeMatches(title, query: QueryParser.parse("\"Science Fiction\"")))
+        XCTAssertFalse(NativeProviderAPI.hanimeMatches(tagged, query: QueryParser.parse("-category:science-fiction")))
+    }
+
+    func testArchiveHomeKeepsLateNonImageAttachments() {
+        let images = (0..<18).map { ["name": "photo\($0).jpg", "path": "/ab/photo\($0).jpg"] }
+        let attachments = images + [["name": "clip.mp4", "path": "/ab/clip.mp4"], ["name": "audio.mp3", "path": "/ab/audio.mp3"]]
+        let row: [String: Any] = ["service": "fanbox", "user": "42", "id": "sample", "attachments": attachments]
+        for provider in [Provider.coomer, .kemono] {
+            let items = NativeProviderAPI.archiveItems(row, provider: provider)
+            XCTAssertEqual(items.filter { $0.type == "image" }.count, 12)
+            XCTAssertTrue(items.contains { $0.stableID.hasSuffix(":18") && $0.type == "video" })
+            XCTAssertTrue(items.contains { $0.stableID.hasSuffix(":19") && $0.type == "audio" })
+        }
+    }
+
+    func testPornhubWebsiteAccountRejectsOtherOrigins() {
+        XCTAssertTrue(PornhubAccountNavigationPolicy.permits(URL(string: "https://www.pornhub.com/")))
+        XCTAssertFalse(PornhubAccountNavigationPolicy.permits(URL(string: "https://www.pornhub.com.example.test/")))
+        XCTAssertFalse(PornhubAccountNavigationPolicy.permits(URL(string: "https://hanime.tv/")))
+        XCTAssertFalse(PornhubAccountNavigationPolicy.permits(URL(string: "http://pornhub.com/")))
     }
 
     func testSizingMatrixForPhoneTabletAndSplitWindows() {
