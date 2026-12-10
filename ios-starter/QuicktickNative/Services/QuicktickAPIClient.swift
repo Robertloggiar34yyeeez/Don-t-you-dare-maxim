@@ -197,7 +197,7 @@ actor QuicktickAPIClient {
     private var hanimeCatalogTask: Task<[Post], Error>?
     private var archivePages: [String: (page: PostPage, expiry: Date)] = [:]
     private var archivePageTasks: [String: Task<PostPage, Error>] = [:]
-    private var archiveCreators: [Provider: [ArchiveCreator]] = [:]
+    private var archiveCreators: [Provider: (entries: [ArchiveCreator], modified: Date)] = [:]
     private var archiveCreatorTasks: [Provider: Task<[ArchiveCreator], Error>] = [:]
 
     init(baseURL: URL? = QuicktickAPIClient.configuredBaseURL(), session: URLSession = .shared, credentials: ProviderCredentials = ProviderCredentials(), cloudSyncEnabled: Bool = false) {
@@ -673,15 +673,20 @@ actor QuicktickAPIClient {
     }
 
     private func creators(for provider: Provider) async throws -> [ArchiveCreator] {
-        if let cached = archiveCreators[provider] { return cached }
+        let freshFor: TimeInterval = 3 * 86_400
+        let now = Date()
+        if let cached = archiveCreators[provider], now.timeIntervalSince(cached.modified) < freshFor {
+            return cached.entries
+        }
         if let running = archiveCreatorTasks[provider] { return try await running.value }
-        if let file = creatorCacheURL(for: provider),
+        if archiveCreators[provider] == nil,
+           let file = creatorCacheURL(for: provider),
            let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
            let modified = attributes[.modificationDate] as? Date,
-           Date().timeIntervalSince(modified) < 3 * 86_400,
+           now.timeIntervalSince(modified) < freshFor,
            let data = try? Data(contentsOf: file),
            let cached = try? JSONDecoder().decode([ArchiveCreator].self, from: data), !cached.isEmpty {
-            archiveCreators[provider] = cached
+            archiveCreators[provider] = (cached, modified)
             return cached
         }
         let session = self.session
@@ -689,7 +694,7 @@ actor QuicktickAPIClient {
         archiveCreatorTasks[provider] = running
         defer { archiveCreatorTasks[provider] = nil }
         let result = try await running.value
-        archiveCreators[provider] = result
+        archiveCreators[provider] = (result, .now)
         if let file = creatorCacheURL(for: provider), let data = try? JSONEncoder().encode(result) {
             try? data.write(to: file, options: .atomic)
         }

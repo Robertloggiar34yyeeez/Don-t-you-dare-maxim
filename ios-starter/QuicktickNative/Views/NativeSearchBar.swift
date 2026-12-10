@@ -16,6 +16,9 @@ struct NativeSearchBar: View {
     @State private var pornhubCategories = PornhubSearchFilters.commonCategories
     @State private var suggestionsLoading = false
     @State private var suggestionsUnavailable = false
+    @State private var suggestionError: String?
+    @State private var suggestionRetry = 0
+    @State private var suggestionsFinished = false
     @State private var loaded = false
     @State private var showRedgifsNiches = false
     init(immersive: Bool = false, focusRequested: Binding<Bool> = .constant(false)) {
@@ -55,7 +58,7 @@ struct NativeSearchBar: View {
             .onAppear(perform: restoreSearchDraft)
             .onDisappear(perform: persistSearchDraft)
             .task(id: "pornhub-categories-" + store.selectedProvider.rawValue) { await loadPornhubCategories() }
-            .task(id: suggestionKey) { await updateSuggestions() }
+            .task(id: "\(suggestionKey)|\(suggestionRetry)") { await updateSuggestions() }
             .task(id: suggestionKey) { await updateVideoSuggestions() }
     }
 
@@ -213,6 +216,7 @@ struct NativeSearchBar: View {
         guard !Task.isCancelled else { return }
         let key = suggestionKey
         suggestions = []; suggestionsLoading = false; suggestionsUnavailable = false
+        suggestionError = nil; suggestionsFinished = false
         displayedSuggestionKey = key
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--ui-testing") { return }
@@ -237,11 +241,12 @@ struct NativeSearchBar: View {
             suggestionsLoading = true
             let values = try await store.api.suggestions(provider: provider, query: query)
             guard !Task.isCancelled, key == suggestionKey else { return }
-            suggestions = values; suggestionsLoading = false
+            suggestions = values; suggestionsLoading = false; suggestionsFinished = true
         } catch {
             if !Task.isCancelled, key == suggestionKey {
                 suggestions = []; suggestionsLoading = false
                 suggestionsUnavailable = isArchive
+                if isArchive { suggestionError = error.localizedDescription }
             }
         }
     }
@@ -382,7 +387,19 @@ struct NativeSearchBar: View {
                     .font(.caption).foregroundStyle(.secondary)
             }.accessibilityIdentifier("archive-artist-loading")
         } else if suggestionsUnavailable {
-            Text("Artist listings are temporarily unavailable. You can still search post titles.")
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Artist directory unavailable").font(.subheadline.weight(.semibold))
+                Text(suggestionError ?? "The provider did not return a readable directory.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Retry artist directory", systemImage: "arrow.clockwise") {
+                    suggestionRetry += 1
+                }
+                .accessibilityIdentifier("archive-artist-retry")
+                Text("You can still search post titles. Access restrictions are not bypassed.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        } else if suggestionsFinished && !browsingPopularArtists {
+            Text("No matching artists. Check the spelling or use a different name.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
