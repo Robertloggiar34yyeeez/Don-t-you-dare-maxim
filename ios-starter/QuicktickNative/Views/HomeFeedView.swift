@@ -2030,6 +2030,13 @@ private struct HanimeTitleArtwork: View {
     let pixels: Int
     @State private var decoded: DecodedMediaImage?
     @State private var loadedCandidates: [String] = []
+    @State private var artworkFailed = false
+    @State private var artworkRetry = 0
+    private struct ArtworkRequest: Equatable {
+        let urls: [String]
+        let pixels: Int
+        let retry: Int
+    }
 
     var body: some View {
         RoundedRectangle(cornerRadius: 12).fill(AppTheme.elevatedSurface)
@@ -2040,15 +2047,30 @@ private struct HanimeTitleArtwork: View {
                             Image(decorative: decoded.image, scale: 1)
                                 .resizable().scaledToFit()
                         } else {
-                            Image(systemName: "film").foregroundStyle(.secondary)
+                            VStack(spacing: 5) {
+                                Image(systemName: "film").foregroundStyle(.secondary)
+                                if urls.isEmpty {
+                                    Text("No title artwork").font(.caption2).foregroundStyle(.secondary)
+                                } else if artworkFailed && loadedCandidates == urls {
+                                    Text("Artwork unavailable").font(.caption2).foregroundStyle(.secondary)
+                                } else {
+                                    ProgressView().controlSize(.small)
+                                }
+                            }.multilineTextAlignment(.center)
                         }
                     }
                     .frame(width: geometry.size.width, height: geometry.size.height)
                     .clipped()
                 }
             }
-            .task(id: urls) {
+            .contextMenu {
+                if !urls.isEmpty {
+                    Button("Retry title artwork", systemImage: "arrow.clockwise") { artworkRetry += 1 }
+                }
+            }
+            .task(id: ArtworkRequest(urls: urls, pixels: pixels, retry: artworkRetry)) {
                 decoded = nil
+                artworkFailed = false
                 loadedCandidates = urls
                 for url in urls {
                     guard !Task.isCancelled else { return }
@@ -2059,6 +2081,7 @@ private struct HanimeTitleArtwork: View {
                     decoded = image
                     return
                 }
+                if !Task.isCancelled { artworkFailed = !urls.isEmpty }
             }
     }
 }

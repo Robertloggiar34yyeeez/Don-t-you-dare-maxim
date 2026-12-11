@@ -514,6 +514,7 @@ struct NativeSearchBar: View {
             form.text = QueryParser.formatted(ParsedQuery(included: [], excluded: QueryParser.parse(form.text).excluded))
             suggestions = []
             focused = false
+            submit()
             return
         }
         var parts = form.text.split(whereSeparator: \.isWhitespace).map(String.init)

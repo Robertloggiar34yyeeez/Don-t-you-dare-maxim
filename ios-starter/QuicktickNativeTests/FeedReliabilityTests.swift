@@ -618,6 +618,34 @@ final class FeedReliabilityTests: XCTestCase {
         XCTAssertFalse(NativeProviderAPI.hanimeMatches(tagged, query: QueryParser.parse("-category:science-fiction")))
     }
 
+    func testCreatorIdentityFilterRejectsOtherAccountsAndServices() {
+        let selected: [String: Any] = ["service": "fanbox", "user": "42", "id": "sample"]
+        XCTAssertTrue(NativeProviderAPI.archiveRowMatchesCreator(selected, service: "fanbox", id: "42"))
+        XCTAssertFalse(NativeProviderAPI.archiveRowMatchesCreator(selected, service: "patreon", id: "42"))
+        XCTAssertFalse(NativeProviderAPI.archiveRowMatchesCreator(selected, service: "fanbox", id: "420"))
+        for provider in [Provider.coomer, .kemono] {
+            let row: [String: Any] = ["service": "fanbox", "user": "42", "id": "sample",
+                                      "file": ["name": "cover.jpg", "path": "/ab/cover.jpg"]]
+            let posts = NativeProviderAPI.archiveItems(row, provider: provider)
+            XCTAssertEqual(posts.count, 1)
+            XCTAssertEqual(NativeProviderAPI.matchingCachedPosts(posts, provider: provider,
+                query: QueryParser.parse("creator:fanbox:42"), immersive: false).count, 1)
+            XCTAssertTrue(NativeProviderAPI.matchingCachedPosts(posts, provider: provider,
+                query: QueryParser.parse("creator:patreon:42"), immersive: false).isEmpty)
+            XCTAssertTrue(NativeProviderAPI.matchingCachedPosts(posts, provider: provider,
+                query: QueryParser.parse("creator:fanbox:420"), immersive: false).isEmpty)
+        }
+    }
+
+    func testCreatorPredictionTypoToleranceIsBounded() {
+        XCTAssertTrue(ArchiveCreator.typoPrefix("fixtre", name: "fixtureartist"))
+        XCTAssertTrue(ArchiveCreator.typoPrefix("fixtu", name: "fixtureartist"))
+        XCTAssertFalse(ArchiveCreator.typoPrefix("zzzz", name: "fixtureartist"))
+        XCTAssertFalse(ArchiveCreator.typoPrefix("fix", name: "fixtureartist"))
+        let entries = [ArchiveCreator(name: "Fixture Artist", service: "fanbox", id: "42", favorites: 1)]
+        XCTAssertEqual(ArchiveCreator.suggestions(in: entries, query: "fixtre").first?.value, "creator:fanbox:42")
+    }
+
     func testArchiveHomeKeepsLateNonImageAttachments() {
         let images = (0..<18).map { ["name": "photo\($0).jpg", "path": "/ab/photo\($0).jpg"] }
         let attachments = images + [["name": "clip.mp4", "path": "/ab/clip.mp4"], ["name": "audio.mp3", "path": "/ab/audio.mp3"]]
