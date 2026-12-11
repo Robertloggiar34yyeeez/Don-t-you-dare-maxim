@@ -1054,8 +1054,8 @@ private struct HanimeAccountBrowserSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var error: String?
     @State private var reloadID = UUID()
-    @AppStorage("quicktick-hanime-account-browser-mode") private var savedMode = HanimeAccountBrowserMode.desktop.rawValue
-    private var mode: HanimeAccountBrowserMode { HanimeAccountBrowserMode(rawValue: savedMode) ?? .desktop }
+    @AppStorage("quicktick-hanime-account-browser-mode") private var savedMode = HanimeAccountBrowserMode.automatic.rawValue
+    private var mode: HanimeAccountBrowserMode { HanimeAccountBrowserMode(rawValue: savedMode) ?? .automatic }
     private func switchMode(_ choice: HanimeAccountBrowserMode) {
         guard choice != mode else { return }
         savedMode = choice.rawValue
@@ -1079,6 +1079,12 @@ private struct HanimeAccountBrowserSheet: View {
                     }
                     Text("If the website rejects a correctly entered password, compare sign-in in Safari. A website validation error has not been resolved by QuickTick.")
                         .font(.caption2).foregroundStyle(.secondary)
+                    HStack {
+                        Button("Use automatic browser mode") { switchMode(.automatic) }
+                            .disabled(mode == .automatic)
+                        Spacer()
+                        Link("Open in Safari", destination: URL(string: "https://hanime.tv/")!)
+                    }.font(.caption.weight(.semibold))
                 }.padding(10)
                 if let error {
                     Text(error).font(.caption).padding(8)

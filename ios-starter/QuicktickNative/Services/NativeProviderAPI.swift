@@ -450,7 +450,13 @@ enum NativeProviderAPI {
                                     query: ParsedQuery, immersive: Bool) -> [Post] {
         posts.filter { post in
             post.providerKey == provider && (!immersive || post.isImmersiveMedia)
-                && query.included.allSatisfy { containsKeyword($0, in: post) }
+                && query.included.allSatisfy { term in
+                    if (provider == .coomer || provider == .kemono), let creator = archiveCreatorRoute(term) {
+                        guard let route = archivePostRoute(post) else { return false }
+                        return route.service == creator.service && route.user == creator.id
+                    }
+                    return containsKeyword(term, in: post)
+                }
                 && !query.excluded.contains { containsKeyword($0, in: post) }
         }
     }
@@ -2558,6 +2564,11 @@ extension NativeProviderAPI {
         } catch APIError.providerStatus(_, 403) {
             throw APIError.server("\(provider.displayName) denied anonymous API access (HTTP 403). Its source currently requires site access; browse it in QuickTick to sign in if supported.")
         } catch APIError.providerStatus(_, 404) {
+            // Never rewind an explicit creator's later pages.
+            if creator != nil {
+                if pageIndex > 0 { return PostPage(items: [], hasMore: false) }
+                throw APIError.providerStatus(provider, 404)
+            }
             usedFallback = true
             // Kemono's own global search UI can receive a 404 on `?q=...`.
             // Reuse the documented recent-post endpoint without its optional
@@ -2606,10 +2617,13 @@ extension NativeProviderAPI {
         let localTerms = usedFallback && creator == nil ? terms : []
         // Reuse the formatter for all rows on this page, rather than constructing one per post.
         let dateFormatter = ISO8601DateFormatter()
-        let visible = raw.flatMap {
-            archiveItems($0, provider: provider, immersive: immersive,
-                         videosOnly: videoTerms != nil, locallyMatching: localTerms,
-                         dateFormatter: dateFormatter)
+        let visible = raw.flatMap { row -> [Post] in
+            if let creator, !archiveRowMatchesCreator(row, service: creator.service, id: creator.id) {
+                return []
+            }
+            return archiveItems(row, provider: provider, immersive: immersive,
+                                videosOnly: videoTerms != nil, locallyMatching: localTerms,
+                                dateFormatter: dateFormatter)
         }
         // Pagination is measured in provider posts, not filtered attachments.
         // Never wrap a typed search to its first page.
@@ -2620,6 +2634,10 @@ extension NativeProviderAPI {
 
     // Typed creator routes are embedded into the canonical post URL. Never
     // use arbitrary URLs from feed JSON for API requests.
+    static func archiveRowMatchesCreator(_ row: [String: Any], service: String, id: String) -> Bool {
+        text(row["service"]).lowercased() == service.lowercased() && text(row["user"]) == id
+    }
+
     static func archivePostRoute(_ post: Post) -> (service: String, user: String, id: String)? {
         guard let provider = post.providerKey, provider == .coomer || provider == .kemono,
               let link = URL(string: post.pageUrl),

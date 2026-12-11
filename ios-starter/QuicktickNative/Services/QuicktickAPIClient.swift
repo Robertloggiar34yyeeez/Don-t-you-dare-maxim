@@ -79,6 +79,26 @@ struct ArchiveCreator: Codable, Sendable {
         return result
     }
 
+    // Bounded single-edit prefix matching, never used to resolve an identity automatically.
+    static func typoPrefix(_ needle: String, name: String) -> Bool {
+        let query = Array(needle)
+        guard query.count >= 4, query.count <= 40 else { return false }
+        let prefix = Array(name.prefix(query.count + 1))
+        for length in [query.count - 1, query.count, query.count + 1] where length <= prefix.count {
+            let candidate = Array(prefix.prefix(length))
+            var i = 0, j = 0, edits = 0
+            while i < query.count && j < candidate.count {
+                if query[i] == candidate[j] { i += 1; j += 1; continue }
+                edits += 1
+                if edits > 1 { break }
+                if query.count >= candidate.count { i += 1 }
+                if candidate.count >= query.count { j += 1 }
+            }
+            if edits + query.count - i + candidate.count - j <= 1 { return true }
+        }
+        return false
+    }
+
     static func suggestions(in entries: [ArchiveCreator], query: String, provider: Provider? = nil) -> [TagSuggestion] {
         let terms = predictionTerms(query)
         let needle = terms.joined()
@@ -105,6 +125,8 @@ struct ArchiveCreator: Codable, Sendable {
                 }
                 rank = 5
             } else if identifier.contains(needle) { rank = 6 }
+            else if terms.count == 1, needle.count >= 4, needle.count <= 40,
+                    typoPrefix(needle, name: name) { rank = 7 }
             else { return nil }
             return (creator, rank)
         }.sorted { a, b in
